@@ -561,6 +561,7 @@ struct platform {
 	int core_shift;                  /* ... in this bit of MPIDR: the phone numbers them in the second affinity field */
 	uint32_t timeout_scale;          /* a kernel on several cores gets this much longer to wait for a lock, 0: as it is */
 	uint32_t small_cores;            /* a bit for each of the slower cores, by number: "small-core" in the device tree */
+	uint32_t vtimer_intid;           /* the EL1 virtual timer's interrupt when it is not 27 (PPI 11): "vtimer-intid" of /arm-io/gic */
 };
 
 static const struct platform platform_qemu_virt = {
@@ -586,6 +587,25 @@ static const struct platform platform_redwood = {
 	 * (XNU's machine_routines.c, ml_choose_slow_core_partners()).
 	 */
 	.small_cores = 0x0f,
+};
+
+static const struct platform platform_fajita = {
+	/*
+	 * The OnePlus 6T (SDM845). The GIC is where SC7280 has it (sdm845.dtsi: 0x17a00000 and 0x17a60000, eight
+	 * redistributors of 0x20000), and the CPU nodes are cpu@0 ... cpu@700 as on redwood: core number in Aff1.
+	 * The I/O window is redwood's, the one the kernel has been run with; SDM845's peripherals are inside it.
+	 */
+	.name = "fajita", .io_base = 0x00400000, .io_size = 0x3FC00000,
+	.gic_dist = 0x17A00000, .gic_redist = 0x17A60000, .uart = 0, .log_other_cpu = 1,
+	.cores = 8, .core_shift = 8,
+	/* Cores 0-3 are Kryo 385 Silver (Cortex-A55, 1.77 GHz), 4-7 Kryo 385 Gold (Cortex-A75, 2.8 GHz). */
+	.small_cores = 0x0f,
+	/*
+	 * SDM845's timers are PPIs 1, 2, 3 and 0 (sdm845.dtsi, timer: secure, non-secure, virtual, hypervisor), not 13, 14, 11
+	 * and 12 as on SC7280: the virtual timer is interrupt 19. Seen on the phone: with the timer due, 19 pends and 27 does not
+	 * (gic_timer_probe(), 8 November 2026).
+	 */
+	.vtimer_intid = 19,
 };
 
 /* ------------------------------------------------------------------------ */
@@ -3430,6 +3450,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_str(&w, "compatible", "arm,gic-v3");
 	uint64_t gic_reg[4] = { plat->gic_dist - plat->io_base, 0x10000, plat->gic_redist - plat->io_base, 0x100000 };
 	dt_prop(&w, "reg", gic_reg, sizeof(gic_reg));
+	if (plat->vtimer_intid != 0) {
+		dt_prop_u32(&w, "vtimer-intid", plat->vtimer_intid);
+	}
 	dt_end(&w);
 	if (plat->uart != 0) {
 		dt_begin(&w, "uart0");
@@ -4308,6 +4331,101 @@ print_banner(void)
 	print("\n");
 }
 
+/*
+ * A port's first question about interrupts, answered before any kernel runs: does the EL1 virtual timer's interrupt
+ * (the platform's vtimer_intid, else 27: the one the kernel's rtclock lives on, xnu/files/osfmk/arm64/gic_v3_irq.c) reach this core's
+ * redistributor? The GIC is set up the way the kernel sets it up, the timer is made to fire with interrupts masked, and
+ * the redistributor's pending bit is looked at; what the registers held, and whether the writes took, is printed.
+ * Everything changed is put back. (Asked of 27 on the OnePlus 6T, it said: not pending, but 19 was. The kernel had run on
+ * until it first had to wait for a timer, and none came: 8 November 2026.)
+ */
+static void
+gic_timer_probe(void)
+{
+	volatile uint8_t *gicd = (volatile uint8_t *)(uintptr_t)PLAT->gic_dist;
+	volatile uint8_t *gicr = NULL, *frame;
+	uint64_t mpidr = READ_SYSREG(MPIDR_EL1), sre, cntv_ctl, igrpen1, pmr, daif;
+	uint32_t affinity = (uint32_t)(((mpidr >> 32) & 0xff) << 24 | (mpidr & 0xffffff));
+	const uint32_t intid = PLAT->vtimer_intid != 0 ? PLAT->vtimer_intid : 27, vt = 1u << intid;
+	int frames = 0;
+
+	print("gicprobe: MPIDR %x, GICD_CTLR %x, GICD_TYPER %x, GICD_IIDR %x\n", mpidr,
+	    (uint64_t)*(volatile uint32_t *)(gicd + 0x0), (uint64_t)*(volatile uint32_t *)(gicd + 0x4),
+	    (uint64_t)*(volatile uint32_t *)(gicd + 0x8));
+	for (frame = (volatile uint8_t *)(uintptr_t)PLAT->gic_redist; frames < 16; frame += 0x20000, frames++) {
+		uint64_t typer = *(volatile uint64_t *)(frame + 0x8);
+
+		print("gicprobe: GICR frame %d at %x: TYPER %x, WAKER %x\n", (uint64_t)frames, (uint64_t)(uintptr_t)frame, typer,
+		    (uint64_t)*(volatile uint32_t *)(frame + 0x14));
+		if ((uint32_t)(typer >> 32) == affinity) {
+			gicr = frame;
+		}
+		if (typer & (1u << 4)) {
+			break;
+		}
+	}
+	if (gicr == NULL) {
+		print("gicprobe: no redistributor for this core's affinity %x\n", (uint64_t)affinity);
+		return;
+	}
+	volatile uint8_t *sgi = gicr + 0x10000;
+	uint32_t igroup = *(volatile uint32_t *)(sgi + 0x80), igrpmod = *(volatile uint32_t *)(sgi + 0xd00);
+	uint32_t isenable = *(volatile uint32_t *)(sgi + 0x100);
+	uint8_t prio = *(sgi + 0x400 + intid);
+
+	__asm__ volatile ("mrs %0, S3_0_C12_C12_5" : "=r" (sre));      /* ICC_SRE_EL1 */
+	__asm__ volatile ("mrs %0, S3_0_C12_C12_7" : "=r" (igrpen1));  /* ICC_IGRPEN1_EL1 */
+	__asm__ volatile ("mrs %0, S3_0_C4_C6_0" : "=r" (pmr));        /* ICC_PMR_EL1 */
+	cntv_ctl = READ_SYSREG(CNTV_CTL_EL0);
+	print("gicprobe: before: IGROUPR0 %x IGRPMODR0 %x ISENABLER0 %x prio %x ISPENDR0 %x; SRE %x IGRPEN1 %x PMR %x CNTV_CTL %x\n",
+	    (uint64_t)igroup, (uint64_t)igrpmod, (uint64_t)isenable, (uint64_t)prio,
+	    (uint64_t)*(volatile uint32_t *)(sgi + 0x200), sre, igrpen1, pmr, cntv_ctl);
+
+	/* as the kernel does: group 1, not group 0 or secure, a middling priority, enabled */
+	__asm__ volatile ("mrs %0, daif" : "=r" (daif));
+	__asm__ volatile ("msr daifset, #0xf\nisb");
+	*(volatile uint32_t *)(sgi + 0x80) = igroup | vt;
+	*(volatile uint32_t *)(sgi + 0xd00) = igrpmod & ~vt;
+	*(sgi + 0x400 + intid) = 0xa0;
+	*(volatile uint32_t *)(sgi + 0x100) = vt;
+	__asm__ volatile ("dsb sy\nisb");
+	print("gicprobe: after setup: IGROUPR0 %x IGRPMODR0 %x ISENABLER0 %x prio %x\n",
+	    (uint64_t)*(volatile uint32_t *)(sgi + 0x80), (uint64_t)*(volatile uint32_t *)(sgi + 0xd00),
+	    (uint64_t)*(volatile uint32_t *)(sgi + 0x100), (uint64_t)*(sgi + 0x400 + intid));
+
+	/* the virtual timer, due in 1 ms, its interrupt not masked at the timer */
+	uint64_t freq = READ_SYSREG(CNTFRQ_EL0), start = READ_SYSREG(CNTVCT_EL0);
+	__asm__ volatile ("msr CNTV_TVAL_EL0, %0\nmsr CNTV_CTL_EL0, %1\nisb" : : "r" (freq / 1000), "r" ((uint64_t)1));
+	uint32_t pending = 0;
+	uint64_t ctl = 0, iar = 1023;
+	while (READ_SYSREG(CNTVCT_EL0) - start < freq / 10) {          /* 100 ms at most */
+		pending = *(volatile uint32_t *)(sgi + 0x200);
+		if (pending & vt) {
+			break;
+		}
+	}
+	ctl = READ_SYSREG(CNTV_CTL_EL0);
+	/* would the CPU interface hand it over? (IAR1 acknowledges it; EOIR1 ends it again) */
+	if (pending & vt) {
+		__asm__ volatile ("mrs %0, S3_0_C12_C12_0" : "=r" (iar));  /* ICC_IAR1_EL1 */
+		if (iar < 1020) {
+			__asm__ volatile ("msr S3_0_C12_C12_1, %0\nisb" : : "r" (iar));  /* ICC_EOIR1_EL1 */
+		}
+	}
+	print("gicprobe: timer: CNTV_CTL %x (bit 2 = condition met), ISPENDR0 %x -> interrupt %d %s; IAR1 gave %d after %d us\n",
+	    ctl, (uint64_t)pending, (uint64_t)intid, (pending & vt) ? "PENDING at the redistributor" : "NOT pending",
+	    iar, (READ_SYSREG(CNTVCT_EL0) - start) * 1000000 / freq);
+
+	/* put everything back */
+	__asm__ volatile ("msr CNTV_CTL_EL0, %0\nisb" : : "r" (cntv_ctl));
+	*(volatile uint32_t *)(sgi + 0x180) = vt & ~isenable;          /* ICENABLER0: only if it was off */
+	*(volatile uint32_t *)(sgi + 0x280) = vt;                       /* ICPENDR0 */
+	*(sgi + 0x400 + intid) = prio;
+	*(volatile uint32_t *)(sgi + 0x80) = igroup;
+	*(volatile uint32_t *)(sgi + 0xd00) = igrpmod;
+	__asm__ volatile ("dsb sy\nmsr daif, %0\nisb" : : "r" (daif));
+}
+
 efi_status EFIAPI
 efi_main(efi_handle image, efi_system_table *st)
 {
@@ -4343,14 +4461,20 @@ efi_main(efi_handle image, efi_system_table *st)
 		SCREEN.width = GOP->mode->info->width;
 		SCREEN.height = GOP->mode->info->height;
 		SCREEN.stride = GOP->mode->info->pixels_per_scanline * 4;
+		/* a phone is known by where its bootloader left the panel's framebuffer */
 		if (SCREEN.base == 0xE1000000ULL) {
 			PLAT = &platform_redwood;
+		} else if (SCREEN.base == 0x9D400000ULL) {
+			PLAT = &platform_fajita;        /* sdm845-oneplus-common.dtsi: splash@9d400000 */
 		} else {
 			ramfb_phone_screen();
 		}
 		print("display %d x %d at %x\n", (uint64_t)SCREEN.width, (uint64_t)SCREEN.height, SCREEN.base);
 	}
 	print("platform %s\n", PLAT->name);
+	if (PLAT == &platform_fajita) {
+		gic_timer_probe();
+	}
 
 	install_exception_hook();
 	wdt_arm();

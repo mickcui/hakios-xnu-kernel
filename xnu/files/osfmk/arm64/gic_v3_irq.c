@@ -72,7 +72,7 @@
 
 #define GIC_SGI_SIGNAL          0           /* cpu_signal(): another processor wants this one's attention */
 #define GIC_SGI_STOP            1           /* psci_smp_stop_here(): the system is going back to the boot loader */
-#define GIC_INTID_VTIMER        27          /* EL1 virtual timer PPI */
+#define GIC_INTID_VTIMER_DEFAULT 27         /* EL1 virtual timer: PPI 11, as the Arm architecture suggests (QEMU, SC7280) */
 #define GIC_INTID_SPI_MIN       32
 #define GIC_INTID_SPURIOUS_MIN  1020
 #define GIC_SPI_MOST            48          /* attached at a time */
@@ -80,6 +80,13 @@
 
 static vm_offset_t gicd_base, gicr_base;
 static vm_size_t   gicr_size;
+/*
+ * The EL1 virtual timer's interrupt: the boot-arg vtimer_intid=, else /arm-io/gic's vtimer-intid, else 27. Not every SoC has it
+ * where the architecture suggests: SDM845's timers are PPIs 1, 2, 3 and 0 (the OnePlus 6T's device tree), so its
+ * virtual timer is interrupt 19, and a kernel that waits for 27 there never sees a timer (8 November 2026).
+ */
+static uint32_t    gic_vtimer_intid = GIC_INTID_VTIMER_DEFAULT;
+#define GIC_INTID_VTIMER        gic_vtimer_intid
 static vm_offset_t gicr_cpu_base[MAX_CPUS]; /* each processor's redistributor frame */
 
 /*
@@ -418,7 +425,7 @@ gic_v3_irq_cpu_init(void)
 {
 	int cpu = cpu_number();
 	vm_offset_t gicr;
-	uint32_t mine = 1u << GIC_INTID_VTIMER;
+	uint32_t mine;
 
 	if (gicd_base == 0) {
 		DTEntry entry;
@@ -440,9 +447,23 @@ gic_v3_irq_cpu_init(void)
 		if (gicd_base == 0 || gicr_base == 0) {
 			panic("gic: cannot map the distributor/redistributor");
 		}
+		/*
+		 * A PPI (16 to 31) that is not one of the two signals between processors: the loader's
+		 * vtimer-intid, and over it the boot-arg vtimer_intid= (what dipper-xnu's loader passes).
+		 */
+		uint32_t intid = 0;
+
+		if (SecureDTGetProperty(entry, "vtimer-intid", &prop, &prop_size) == kSuccess && prop_size == sizeof(uint32_t)) {
+			intid = *(uint32_t const *)prop;
+		}
+		PE_parse_boot_argn("vtimer_intid", &intid, sizeof(intid));
+		if (intid >= 16 && intid < GIC_INTID_SPI_MIN) {
+			gic_vtimer_intid = intid;
+		}
 	} else if (gicr_cpu_base[cpu] != 0) {
 		return;
 	}
+	mine = 1u << GIC_INTID_VTIMER;
 
 	/* System-register CPU interface */
 	__builtin_arm_wsr64("ICC_SRE_EL1", __builtin_arm_rsr64("ICC_SRE_EL1") | 1);
