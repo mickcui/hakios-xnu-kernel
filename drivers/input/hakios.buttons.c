@@ -134,6 +134,9 @@ struct peripheral {
 };
 static struct peripheral pon = { .name = "the PMK8350's power-on block", .id = 0x013 };          /* registers 0x1300 of slave 0 */
 static struct peripheral pin = { .name = "GPIO6 of the PM7325", .id = 0x18d };                   /* registers 0x8d00 of slave 1 */
+static struct peripheral pin_down = { .name = "GPIO5 of the PM8998", .id = 0x0c4 };              /* registers 0xc400 of slave 0 (fajita) */
+static uint8_t pon_subtype = 0x09, pon_kpdpwr = 0x80, pon_resin = 0x40;
+static bool pin_down_usable;
 
 /* How the reads have gone: said once a minute. */
 static struct {
@@ -230,6 +233,7 @@ find_channel(struct peripheral *p, uint32_t channels)
 
 /* the power-on block, of the kind that is split in two ("generation 3"): this is its half for the operating system */
 #define PON_TYPE                0x01
+#define PON_SUBTYPE_GEN2        0x04            /* PM8998 (SDM845): [0] KPDPWR_N, [1] RESIN_N */
 #define PON_SUBTYPE_HLOS        0x09
 #define PON_KPDPWR              0x80            /* in the status and in the interrupt registers */
 #define PON_RESIN               0x40
@@ -314,17 +318,30 @@ buttons_poll(void)
 {
 	static unsigned said;
 	const char *problem;
-	uint8_t status;
+	uint8_t status, down_status = GPIO_LEVEL;
+	bool down_pressed = false;
 
 	if (power.usable || volume_down.usable) {
 		problem = spmi_read(&pon, REG_RT_STATUS, &status, 1);
 		if (problem == NULL) {
-			button_look(&power, status & PON_KPDPWR);
-			button_look(&volume_down, status & PON_RESIN);
+			button_look(&power, (status & pon_kpdpwr) != 0);
+			down_pressed = (status & pon_resin) != 0;
 		} else if (said < 8) {
 			said++;
 			printf("buttons: reading %s: %s\n", pon.name, problem);
 		}
+	}
+	if (pin_down_usable) {
+		problem = spmi_read(&pin_down, REG_RT_STATUS, &down_status, 1);
+		if (problem == NULL) {
+			down_pressed = down_pressed || !(down_status & GPIO_LEVEL);
+		} else if (said < 8) {
+			said++;
+			printf("buttons: reading %s: %s\n", pin_down.name, problem);
+		}
+	}
+	if (volume_down.usable) {
+		button_look(&volume_down, down_pressed);
 	}
 	if (volume_up.usable) {
 		problem = spmi_read(&pin, REG_RT_STATUS, &status, 1);
@@ -369,7 +386,8 @@ pon_inputs(void)
 	const char *problem;
 	uint8_t r[8], more[2];
 
-	printf("buttons: next: read the status and the interrupt setup of %s (registers 0x1310 to 0x1319)\n", pon.name);
+	printf("buttons: next: read the status and the interrupt setup of %s (registers 0x%02x10 to 0x%02x19)\n", pon.name,
+	    pon.id & 0xff, pon.id & 0xff);
 	problem = spmi_read(&pon, REG_RT_STATUS, r, 8);
 	if (problem == NULL) {
 		problem = spmi_read(&pon, REG_INT_LATCHED, more, 2);
@@ -379,12 +397,12 @@ pon_inputs(void)
 		return;
 	}
 	printf("buttons: power-on block: status %#x (power %s, volume down %s); interrupts: edge %#x, high %#x, low %#x, "
-	    "enabled %#x, latched %#x, pending %#x\n", r[0], (r[0] & PON_KPDPWR) ? "HELD" : "released",
-	    (r[0] & PON_RESIN) ? "HELD" : "released", r[REG_INT_SET_TYPE - REG_RT_STATUS], r[REG_INT_POLARITY_HIGH - REG_RT_STATUS],
+	    "enabled %#x, latched %#x, pending %#x\n", r[0], (r[0] & pon_kpdpwr) ? "HELD" : "released",
+	    (r[0] & pon_resin) ? "HELD" : "released", r[REG_INT_SET_TYPE - REG_RT_STATUS], r[REG_INT_POLARITY_HIGH - REG_RT_STATUS],
 	    r[REG_INT_POLARITY_LOW - REG_RT_STATUS], r[REG_INT_ENABLED - REG_RT_STATUS], more[0], more[1]);
 	power.usable = volume_down.usable = true;
-	power.last = r[0] & PON_KPDPWR;
-	volume_down.last = r[0] & PON_RESIN;
+	power.last = (r[0] & pon_kpdpwr) != 0;
+	volume_down.last = (r[0] & pon_resin) != 0;
 }
 
 /* Step 4 for the pin: it is volume up only if it is an input with a pull-up, and switched on. */
@@ -395,7 +413,8 @@ pin_input(void)
 	uint8_t c[8], status = 0;
 	unsigned mode, pull;
 
-	printf("buttons: next: read the setup and the level of %s (registers 0x8d40 to 0x8d47, 0x8d10)\n", pin.name);
+	printf("buttons: next: read the setup and the level of %s (registers 0x%02x40 to 0x%02x47, 0x%02x10)\n", pin.name,
+	    pin.id & 0xff, pin.id & 0xff, pin.id & 0xff);
 	problem = spmi_read(&pin, GPIO_REG_MODE, c, 8);
 	if (problem == NULL) {
 		problem = spmi_read(&pin, REG_RT_STATUS, &status, 1);
@@ -418,6 +437,38 @@ pin_input(void)
 	}
 	volume_up.usable = true;
 	volume_up.last = !(status & GPIO_LEVEL);
+}
+
+static void
+pin_down_input(void)
+{
+	const char *problem;
+	uint8_t c[8], status = 0;
+	unsigned mode, pull;
+
+	printf("buttons: next: read the setup and the level of %s (registers 0x%02x40 to 0x%02x47, 0x%02x10)\n", pin_down.name,
+	    pin_down.id & 0xff, pin_down.id & 0xff, pin_down.id & 0xff);
+	problem = spmi_read(&pin_down, GPIO_REG_MODE, c, 8);
+	if (problem == NULL) {
+		problem = spmi_read(&pin_down, REG_RT_STATUS, &status, 1);
+	}
+	if (problem != NULL) {
+		printf("buttons: %s: %s\n", pin_down.name, problem);
+		return;
+	}
+	mode = c[0] & 3;
+	pull = c[GPIO_REG_PULL - GPIO_REG_MODE] & 7;
+	printf("buttons: volume down's pin: mode %u (%s), supply %u, pull %u (%s), %s; registers 0x40.. = %02x %02x %02x %02x %02x %02x "
+	    "%02x %02x; level %s\n", mode, mode == 0 ? "input" : mode == 1 ? "output" : mode == 2 ? "input and output" : "analog",
+	    c[GPIO_REG_SUPPLY - GPIO_REG_MODE] & 7, pull, pull < 4 ? "up" : pull == 4 ? "down" : "none",
+	    (c[GPIO_REG_ENABLE - GPIO_REG_MODE] & 0x80) ? "enabled" : "DISABLED", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+	    (status & GPIO_LEVEL) ? "high (released)" : "LOW (held)");
+	if (mode != 0 || pull >= 4 || !(c[GPIO_REG_ENABLE - GPIO_REG_MODE] & 0x80)) {
+		return;
+	}
+	pin_down_usable = true;
+	volume_down.usable = true;
+	volume_down.last = volume_down.last || !(status & GPIO_LEVEL);
 }
 
 static void
@@ -458,13 +509,26 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 	printf("buttons: step 2: look through the arbiter's table for the channels of the two peripherals\n");
 	find_channel(&pon, channels);
 	find_channel(&pin, channels);
+	if (!pon.found) {
+		pon.name = "the PM8998's power-on block";
+		pon.id = 0x008;
+		pon_subtype = PON_SUBTYPE_GEN2;
+		pon_kpdpwr = 0x01;
+		pon_resin = 0x02;
+		pin.name = "GPIO6 of the PM8998";
+		pin.id = 0x0c5;
+		find_channel(&pon, channels);
+		find_channel(&pin, channels);
+		find_channel(&pin_down, channels);
+	}
 	if (steps < 3) {
 		goto out;
 	}
 
 	printf("buttons: step 3: the first transfers on the SPMI bus\n");
-	pon_known = identify(&pon, PON_TYPE, PON_SUBTYPE_HLOS, PON_SUBTYPE_HLOS);
+	pon_known = identify(&pon, PON_TYPE, pon_subtype, pon_subtype);
 	pin_known = identify(&pin, GPIO_TYPE, GPIO_SUBTYPE_LV, GPIO_SUBTYPE_MV_VIN3);
+	bool pin_down_known = pin_down.found && identify(&pin_down, GPIO_TYPE, GPIO_SUBTYPE_LV, GPIO_SUBTYPE_MV_VIN3);
 	if (steps < 4) {
 		goto out;
 	}
@@ -475,6 +539,9 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 	}
 	if (pin_known) {
 		pin_input();
+	}
+	if (pin_down_known) {
+		pin_down_input();
 	}
 	if (!power.usable && !volume_up.usable) {
 		printf("buttons: nothing that can be read: no buttons\n");

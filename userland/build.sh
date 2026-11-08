@@ -488,6 +488,16 @@ if [ -f ../fw-wifi/wpss.mdt ]; then
 	# SHARE=1: leave it out, for an image that is going to somebody else -- it is a passphrase
 	if [ -z "$SHARE" ] && [ -f ../fw-wifi/network ]; then install -m 0600 ../fw-wifi/network root/fw/network; fi
 fi
+# ... or the WCN3990's (fajita, SDM845): the radio's firmware runs in the modem, which loads wlanmdsp.mbn
+# from the phone's own modem partition; what the kernel's ath10k needs here is linux-firmware's API file
+# (firmware-5.bin: what the firmware can do, nothing of it runs) and board data (board-2.bin)
+if [ -f ../fw-wifi/firmware-5.bin ]; then
+	mkdir -p root/fw
+	install -m 0644 ../fw-wifi/firmware-5.bin root/fw/
+	[ -f ../fw-wifi/board-2.bin ] && install -m 0644 ../fw-wifi/board-2.bin root/fw/
+	rm -f root/fw/network
+	if [ -z "$SHARE" ] && [ -f ../fw-wifi/network ]; then install -m 0600 ../fw-wifi/network root/fw/network; fi
+fi
 # ... and the vibration motor's waveforms, the phone's /vendor/firmware/aw8697_haptic.bin, from ../fw-haptic
 # (drivers/haptic/hakios.haptic.c, haptic=3; 3.6 KB, the vendor's and not in the repository either)
 if [ -f ../fw-haptic/aw8697_haptic.bin ]; then

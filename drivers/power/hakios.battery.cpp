@@ -10,7 +10,8 @@
  * the Batteries widget, Settings > Battery.
  *
  * What the values are comes from the audio DSP's battery manager (drivers/audio/hakios.adsp.c,
- * with adsp=1, unless battmgr=0), by way of drivers/power/hakios.battery.c, which calls
+ * with adsp=1, unless battmgr=0), or fajita's local BQ274xx gauge, by way of
+ * drivers/power/hakios.battery.c, which calls
  * HakiosBatteryReport() with every reading; the first one makes the service. Nothing here asks
  * the charger anything or tells it anything.
  *
@@ -49,6 +50,7 @@ class HakiosBattery : public IOPMPowerSource
 
 public:
 	void report(const struct hakios_battery_state * b);
+	void unavailable(void);
 
 private:
 	void number(const char * key, long long value);
@@ -120,6 +122,7 @@ HakiosBattery::report(const struct hakios_battery_state * b)
 	bool charging = b->external && b->status == 1;          /* POWER_SUPPLY_STATUS_CHARGING */
 
 	percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
+	flag("BatteryDataValid", true);
 	setBatteryInstalled(b->present != 0);
 	setExternalConnected(b->external != 0);
 	setExternalChargeCapable(b->external != 0);
@@ -185,6 +188,23 @@ HakiosBattery::report(const struct hakios_battery_state * b)
 		OSSafeReleaseNULL(none);
 	}
 	updateStatus();
+}
+
+void
+HakiosBattery::unavailable(void)
+{
+	/* Retain last-known UI values, but explicitly invalidate them; never synthesize 0% charge. */
+	flag("BatteryDataValid", false);
+	updateStatus();
+}
+
+extern "C" void HakiosBatteryUnavailable(void);
+void
+HakiosBatteryUnavailable(void)
+{
+	if (battery != NULL) {
+		battery->unavailable();
+	}
 }
 
 /* With every reading of the battery (drivers/power/hakios.battery.c); the first one makes the service. One caller at a time. */

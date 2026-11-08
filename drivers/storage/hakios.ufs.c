@@ -3,9 +3,10 @@
  * UFS (/dev/ufs_NAME and /dev/rufs_NAME, NAME as the partition table has it). Read only, but for
  * the one place the data of Darwin lives (ufs_write=1, below).
  *
- * There is no UFS driver here, and none is needed. UEFI never exits on this port: Qualcomm's own
- * UFS driver (UFSDxe) has brought up the controller, its PHY, its clocks and power, and stays
- * resident, and xnuloader keeps serving the kernel from core 0 while the kernel runs on another
+ * The default path uses firmware block I/O, not the native controller driver below. UEFI never
+ * exits on this port: Qualcomm's UFSDxe, or U-Boot's EFI block-I/O implementation on fajita,
+ * has brought up the controller, PHY, clocks and power and stays resident. xnuloader serves
+ * the kernel from core 0 while the kernel runs on another
  * core (it already does for the battery). So with ufs=2 on its command line the loader publishes a
  * page (ufs_shared_pa=) with the table of partitions, a request and an answer, and a buffer; this
  * driver writes a request -- which partition, which blocks -- and core 0 reads them with that
@@ -1138,6 +1139,134 @@ hakios_var_save_on_return(void)
 	}
 }
 
+/*
+ * ufs_gpt_check=1: a device-independent, read-only mailbox check. Only GPT headers and entry
+ * arrays of the raw units are read, twice each. No partition payload, mount, native list switch,
+ * or firmware-size assumptions. A malformed header stops the check before its table is read.
+ */
+#define UFS_GPT_BLOCK 4096u
+#define UFS_GPT_TABLE_MAX (1u << 20)
+
+/* BEGIN UFS GPT parser (also compiled by tools/ufs-gpt-test.py on the host). */
+struct ufs_gpt_info {
+	uint64_t table_lba, table_bytes, first, last;
+	uint32_t count, entry_size, table_crc;
+	uint8_t guid[16];
+};
+
+static bool
+ufs_gpt_header(uint8_t *h, uint64_t blocks, bool backup, struct ufs_gpt_info *g)
+{
+	uint32_t size, want, got;
+	uint64_t current, alternate, table_blocks;
+
+	if (blocks < 6 || blocks > UINT64_MAX / UFS_GPT_BLOCK || memcmp(h, "EFI PART", 8) != 0) {
+		return false;
+	}
+	memcpy(&size, h + 12, 4);
+	if (size < 92 || size > UFS_GPT_BLOCK) {
+		return false;
+	}
+	memcpy(&want, h + 16, 4);
+	memset(h + 16, 0, 4);
+	got = crc32(0, h, size);
+	memcpy(h + 16, &want, 4);
+	if (got != want) {
+		return false;
+	}
+	memcpy(&current, h + 24, 8);
+	memcpy(&alternate, h + 32, 8);
+	memcpy(&g->first, h + 40, 8);
+	memcpy(&g->last, h + 48, 8);
+	memcpy(g->guid, h + 56, 16);
+	memcpy(&g->table_lba, h + 72, 8);
+	memcpy(&g->count, h + 80, 4);
+	memcpy(&g->entry_size, h + 84, 4);
+	memcpy(&g->table_crc, h + 88, 4);
+	if (current != (backup ? blocks - 1 : 1) || alternate != (backup ? 1 : blocks - 1) ||
+	    g->first < 3 || g->last < g->first || g->last >= blocks - 1 || g->count == 0 ||
+	    g->entry_size < 128 || g->entry_size > 4096 || (g->entry_size & (g->entry_size - 1)) != 0) {
+		return false;
+	}
+	g->table_bytes = (uint64_t)g->count * g->entry_size;
+	if (g->table_bytes > UFS_GPT_TABLE_MAX) {
+		return false;
+	}
+	table_blocks = (g->table_bytes + UFS_GPT_BLOCK - 1) / UFS_GPT_BLOCK;
+	if (g->table_lba < 2 || g->table_lba >= blocks - 1 || table_blocks > blocks - 1 - g->table_lba) {
+		return false;
+	}
+	/* The table must be outside the usable data area, next to its own header, not in Nura. */
+	return backup ? g->table_lba > g->last : g->table_lba + table_blocks <= g->first;
+}
+/* END UFS GPT parser */
+
+static void
+ufs_gpt_check(void)
+{
+	uint8_t *h = kalloc_data(2 * UFS_GPT_BLOCK, Z_WAITOK);
+	uint8_t *a = kalloc_data(UFS_GPT_TABLE_MAX, Z_WAITOK);
+	uint8_t *b = kalloc_data(UFS_GPT_TABLE_MAX, Z_WAITOK);
+	uint32_t checked = 0;
+	bool good = h != NULL && a != NULL && b != NULL;
+
+	for (uint32_t i = 0; good && i < ufs_parts; i++) {
+		volatile struct loader_block_part *e = &ufs_page->part[i];
+		struct ufs_gpt_info primary = { 0 }, g;
+		if (!(e->flags & BLOCK_PART_UNIT)) {
+			continue;
+		}
+		if (e->block_size != UFS_GPT_BLOCK || e->blocks < 6 || e->blocks > UINT64_MAX / UFS_GPT_BLOCK) {
+			good = false;
+			break;
+		}
+		for (unsigned side = 0; good && side < 2; side++) {
+			uint64_t offset = (side ? e->blocks - 1 : 1) * UFS_GPT_BLOCK;
+			const char *why = NULL;
+			if (ufs_read_mailbox(i, offset, h, UFS_GPT_BLOCK) != 0 ||
+			    ufs_read_mailbox(i, offset, h + UFS_GPT_BLOCK, UFS_GPT_BLOCK) != 0) {
+				why = "header read failed";
+			} else if (memcmp(h, h + UFS_GPT_BLOCK, UFS_GPT_BLOCK) != 0) {
+				why = "header changed between reads";
+			} else if (!ufs_gpt_header(h, e->blocks, side != 0, &g)) {
+				why = "header CRC or bounds invalid";
+			} else if (side && (g.table_bytes != primary.table_bytes || g.count != primary.count ||
+			    g.entry_size != primary.entry_size || g.first != primary.first || g.last != primary.last ||
+			    memcmp(g.guid, primary.guid, 16) != 0 || g.table_crc != primary.table_crc)) {
+				why = "backup differs from primary";
+			} else if (ufs_read_mailbox(i, g.table_lba * UFS_GPT_BLOCK, b, g.table_bytes) != 0) {
+				why = "table read failed";
+			} else if (crc32(0, b, (size_t)g.table_bytes) != g.table_crc) {
+				why = "table CRC invalid";
+			} else if (side && memcmp(a, b, (size_t)g.table_bytes) != 0) {
+				why = "backup table differs from primary";
+			} else {
+				if (!side) {
+					primary = g;
+					memcpy(a, b, (size_t)g.table_bytes);
+				}
+				if (ufs_read_mailbox(i, g.table_lba * UFS_GPT_BLOCK, b, g.table_bytes) != 0 ||
+				    memcmp(a, b, (size_t)g.table_bytes) != 0) {
+					why = "table repeat read failed or differed";
+				}
+			}
+			if (why != NULL) {
+				printf("ufs: GPT check: entry %u %s: %s: STOP\n", i, side ? "backup" : "primary", why);
+				good = false;
+			} else {
+				printf("ufs: GPT check: entry %u %s: header/table CRC and repeat reads PASS (%u entries, %llu bytes)\n",
+				    i, side ? "backup" : "primary", g.count, g.table_bytes);
+			}
+		}
+		checked += good;
+	}
+	if (h != NULL) { kfree_data(h, 2 * UFS_GPT_BLOCK); }
+	if (a != NULL) { kfree_data(a, UFS_GPT_TABLE_MAX); }
+	if (b != NULL) { kfree_data(b, UFS_GPT_TABLE_MAX); }
+	printf("ufs: GPT check: %s, %u units checked; %llu read errors; writes disabled=%s\n",
+	    good && checked != 0 ? "PASS" : "STOPPED", checked, ufs_errors, ufs_write_part < 0 ? "yes" : "no");
+}
+
 /* ---- the check: the partitions there are images of, hashed as the loader hashes them ---- */
 
 static const struct {
@@ -1746,6 +1875,10 @@ hakios_ufs_init(void)
 		if (ufs_page->part[i].flags & BLOCK_PART_UNIT) {
 			continue;               /* the units are for this kernel's own driver to be checked against */
 		}
+		if (ufs_page->part[i].name[0] == 0) {
+			printf("ufs: entry %u is unnamed: no device node\n", i);
+			continue;               /* some U-Boot partition handles have no GPT name */
+		}
 		snprintf(name, sizeof(name), "ufs_%s", ufs_page->part[i].name);
 		if (devfs_make_node(makedev(ufs_bmajor, i), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "%s", name) == NULL) {
 			printf("ufs: no node for %s (the same name twice?)\n", name);
@@ -1758,6 +1891,17 @@ hakios_ufs_init(void)
 	ufs_ready = true;
 	printf("ufs: %u partitions of the phone's storage as /dev/ufs_NAME and /dev/rufs_NAME, read only, "
 	    "through the loader's page at %llx and its %u KB buffer\n", made, pa, ufs_buffer_size >> 10);
+
+	check = 0;
+	/* ufs_gpt_check=1: validate primary/backup GPT and repeat reads, before any native handover. */
+	if (PE_parse_boot_argn("ufs_gpt_check", &check, sizeof(check)) && check == 1) {
+		uint32_t writing = 0;
+		if (PE_parse_boot_argn("ufs_write", &writing, sizeof(writing)) && writing) {
+			printf("ufs: GPT check: refused alongside ufs_write; use a read-only run\n");
+		} else {
+			ufs_gpt_check();
+		}
+	}
 
 	/*
 	 * ufs_write=1: /dev/rufs_darwin takes writes, past the Darwin volume and the cryptexes. darwin

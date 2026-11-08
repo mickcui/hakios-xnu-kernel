@@ -31,6 +31,7 @@ void hakios_ddr_quiesce(void);
 void hakios_ufs_quiesce(void);
 void hakios_var_save_on_return(void);
 void hakios_mic_quiesce(void);
+void hakios_battery_quiesce(void);
 void HakiosWLANStart(const char *interface, const uint8_t *address);
 
 #ifndef HAKIOS_VIRTIO_INPUT
@@ -60,6 +61,7 @@ bool hakios_virtio_blk_dev(__unused dev_t dev) { return false; }
 
 #ifndef HAKIOS_BATTERY
 void hakios_battery_init(void) {}
+void hakios_battery_quiesce(void) {}
 int hakios_battery_temperature(void) { return -273; }      /* "not known", as the driver says before its first reading */
 void hakios_battery_report(__unused const struct hakios_battery_state *state) {}
 #endif

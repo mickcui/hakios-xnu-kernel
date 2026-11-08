@@ -34,4 +34,12 @@ while IFS="$(printf '\t')" read -r src tree; do
 done <<EOF2
 $(python3 "$HERE/../tools/hakios-config.py" external-files)
 EOF2
+for h in $(find "$HERE/../devices" -name '*.h' 2>/dev/null); do
+	dst="$TREE/bsd/dev/$(basename "$h")"
+	if [ ! -e "$dst" ] || [ "$h" -nt "$dst" ]; then
+		cp -p "$h" "$dst"
+		echo "sync-drivers: ${h#$HERE/../} -> bsd/dev/$(basename "$h")"
+		copied=$((copied + 1))
+	fi
+done
 [ "$copied" -gt 0 ] || echo "sync-drivers: drivers in step with the kernel tree"

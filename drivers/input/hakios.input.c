@@ -290,6 +290,10 @@ hakios_input_init(void)
 	hakios_net_init();
 	hakios_adreno_init();
 	hakios_wifi_init();
+#ifdef HAKIOS_WCN3990
+	extern void hakios_wcn3990_init(void);
+	hakios_wcn3990_init();
+#endif
 	hakios_adsp_init();
 	hakios_mpss_init();
 }

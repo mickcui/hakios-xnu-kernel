@@ -111,6 +111,8 @@ once(void)
 	bool charging = false, full = false;
 	int got = IOPSGetPercentRemaining(&percent, &charging, &full);
 
+	printf("battery_test: telemetry valid %d, from local gauge %d\n",
+	    kernel("kern.hakios.battery_valid"), kernel("kern.hakios.battery_from_gauge"));
 	printf("battery_test: the kernel says %d%%, %d mV, %d mA, %d C, battery %d, charger %d, charging %d, from the DSP %d\n",
 	    kernel("kern.hakios.battery_soc"), kernel("kern.hakios.battery_voltage_mv"), kernel("kern.hakios.battery_current_ma"),
 	    kernel("kern.hakios.battery_temperature_c"), kernel("kern.hakios.battery_present"),

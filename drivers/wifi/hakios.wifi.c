@@ -4325,6 +4325,15 @@ hakios_wifi_init(void)
 		printf("wifi: wifi=%u is not understood: wifi=1 turns the radio on, wifi_step=N goes the first N steps of that\n", on);
 		return;
 	}
+	/*
+	 * fajita (OnePlus 6T, SDM845) has the same peripheral base as redwood but a WCN3990 whose firmware the modem runs:
+	 * its Wi-Fi is devices/fajita/drivers/wifi/hakios.wcn3990.c (mi8rp_* arguments). There wifi=1 only tells user space
+	 * (net_test wifi) to configure en0; nothing of this WCN6750 driver may touch that phone.
+	 */
+	if (PE_state.video.v_baseAddr == 0x9d400000UL) {
+		printf("wifi: fajita: the WCN6750 driver is not for this phone; its WCN3990 is hakios.wcn3990.c's (mi8rp_*)\n");
+		return;
+	}
 	if (pe_arm_get_soc_base_phys() != HAKIOS_SOC_BASE) {
 		if (last_step != 0 && PE_parse_boot_argn("wifi_lx", &back, sizeof(back)) && back) {
 			/* a check of what is under the driver: it gets as far as finding no firmware to talk to */

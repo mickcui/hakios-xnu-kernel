@@ -60,18 +60,40 @@ lx_os_free(void *memory, unsigned long size)
  * in between (as hakios.adreno.c does with what it shares with the GPU); the first, cached
  * view is written out and never used again.
  */
-void *
-lx_os_radio_memory(unsigned long size, unsigned long long *address)
+static vm_offset_t radio_reserved;
+static vm_size_t radio_reserved_size;
+
+int
+lx_os_reserve_radio_memory(unsigned long size)
 {
-	vm_offset_t cached = 0, uncached;
-	uint64_t physical;
+	vm_offset_t cached = 0;
 
 	size = round_page(size);
+	if (radio_reserved != 0) {
+		return size == radio_reserved_size ? 0 : EINVAL;
+	}
 	if (kmem_alloc_contig(kernel_map, &cached, size, 0, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) !=
 	    KERN_SUCCESS) {
 		say("lx: no %lu bytes of memory in one piece\n", size);
+		return ENOMEM;
+	}
+	radio_reserved = cached;
+	radio_reserved_size = size;
+	say("lx: reserved %lu bytes before radio startup\n", size);
+	return 0;
+}
+
+void *
+lx_os_radio_memory(unsigned long size, unsigned long long *address)
+{
+	vm_offset_t cached, uncached;
+	uint64_t physical;
+
+	size = round_page(size);
+	if (lx_os_reserve_radio_memory(size) != 0) {
 		return NULL;
 	}
+	cached = radio_reserved;
 	physical = kvtophys(cached);
 	bzero((void *)cached, size);
 	for (vm_offset_t line = cached; line < cached + size; line += 64) {
@@ -79,6 +101,15 @@ lx_os_radio_memory(unsigned long size, unsigned long long *address)
 	}
 	__asm__ volatile ("dsb sy");
 	uncached = ml_io_map_unmappable(physical, size, VM_WIMG_WCOMB);
+	extern bool mi8_lx_on;
+	if (mi8_lx_on && uncached != 0) {
+		extern bool mi8_wsmmu_map(uint64_t physical, uint64_t size);
+		if (!mi8_wsmmu_map(physical, size)) {
+			return NULL;
+		}
+		*address = physical;
+		return (void *)uncached;
+	}
 	if (uncached == 0 || !hakios_wifi_radio_map(physical, size, address)) {
 		return NULL;
 	}
@@ -214,6 +245,11 @@ lx_os_option(const char *name)
 int
 lx_os_firmware(const char *name, const void **data, unsigned long *size)
 {
+	extern bool mi8_lx_on;
+	if (mi8_lx_on) {
+		extern int mi8_lx_firmware(const char *name, const void **data, unsigned long *size);
+		return mi8_lx_firmware(name, data, size);
+	}
 	uint64_t length = 0;
 	const uint8_t *file = hakios_wifi_driver_file(name, &length);
 
@@ -228,6 +264,11 @@ lx_os_firmware(const char *name, const void **data, unsigned long *size)
 int
 lx_os_rproc_boot(void)
 {
+	extern bool mi8_lx_on;
+	if (mi8_lx_on) {
+		extern bool mi8_lx_fw_ready(void);
+		return mi8_lx_fw_ready() ? 0 : ENXIO;
+	}
 	return hakios_wifi_dsp_is_up() ? 0 : ENXIO;
 }
 
@@ -443,13 +484,20 @@ int
 lx_os_irq_attach(unsigned vector, void (*function)(void *), void *argument)
 {
 	kern_return_t kr;
+	extern bool mi8_lx_on;
 
+	if (mi8_lx_on && lx_irq_first == 0) {
+		extern bool mi8_lx_irq_lines(uint32_t *first);
+		if (!mi8_lx_irq_lines(&lx_irq_first)) {
+			return ENODEV;
+		}
+	}
 	if (vector >= LX_VECTORS || lx_irq_first == 0 || function == NULL) {
 		return EINVAL;
 	}
 	if (lx_irq_thread == THREAD_NULL) {
-		hakios_wifi_tell("lx: wifi_irq: THE GIC'S DISTRIBUTOR IS WRITTEN for the radio's interrupts: each vector's SPI (%u + v) edge-"
-		    "triggered, group 1, routed to this processor, then enabled\n", lx_irq_first);
+		hakios_wifi_tell("lx: wifi_irq: THE GIC'S DISTRIBUTOR IS WRITTEN for the radio's interrupts: each vector's SPI (%u + v) %s-"
+		    "triggered, group 1, routed to this processor, then enabled\n", lx_irq_first, mi8_lx_on ? "level" : "edge");
 		if (kernel_thread_start(lx_irq_runs, NULL, &lx_irq_thread) != KERN_SUCCESS) {
 			lx_irq_thread = THREAD_NULL;
 			return ENOMEM;
@@ -461,7 +509,7 @@ lx_os_irq_attach(unsigned vector, void (*function)(void *), void *argument)
 	lx_vector[vector].argument = argument;
 	lx_vector[vector].attached = true;
 	lck_mtx_unlock(&lx_irq_lock);
-	if ((kr = gic_v3_spi_attach(lx_irq_first + vector, true, lx_irq_arrived, NULL)) != KERN_SUCCESS) {
+	if ((kr = gic_v3_spi_attach(lx_irq_first + vector, mi8_lx_on ? false : true, lx_irq_arrived, NULL)) != KERN_SUCCESS) {
 		lck_mtx_lock(&lx_irq_lock);
 		lx_vector[vector].attached = false;
 		lck_mtx_unlock(&lx_irq_lock);

@@ -1,0 +1,4 @@
+# Fajita fuel-gauge telemetry validation: no synthetic touches, URLs or charging changes.
+# RC_JOBS=rc.jobs.bq, battery=1 battery_bq=1; compare kernel, IOPMPowerSource and IOPS.
+/redwood/bin/rwtouch wait 10
+/redwood/bin/battery_test 8 5

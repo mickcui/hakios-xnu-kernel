@@ -45,8 +45,19 @@ extern kern_return_t thread_terminate(thread_t thread);
 
 /* RPMh's sequencer (TCS 0 of the RSC): the audio DSP's and the modem's drivers write the same slots, so every request goes through this lock */
 extern lck_mtx_t hakios_rsc_lock;
+extern void loader_log_putc(char c);
 
-static vm_offset_t tlmm, gcc, se, rsc, cmd_db;
+static vm_offset_t tlmm, tlmm_east, tlmm_north, gcc, se, rsc, cmd_db;
+
+static bool
+is_sdm845(void)
+{
+	uint64_t midr = __builtin_arm_rsr64("MIDR_EL1");
+	uint32_t impl = (uint32_t)(midr >> 24) & 0xff;
+	uint32_t part = (uint32_t)(midr >> 4) & 0xfff;
+
+	return (impl == 0x51 && (part == 0x802 || part == 0x803)) || PE_state.video.v_baseAddr == 0x9d400000UL;
+}
 
 static inline uint32_t
 rd(vm_offset_t address)
@@ -76,8 +87,21 @@ sleep_ms(uint32_t ms)
 
 #define TLMM_PHYS               0x0f100000UL
 #define TLMM_SIZE               0x100000UL
-#define GPIO_CFG(n)             (tlmm + 0x1000UL * (n))         /* [1:0] pull, [5:2] function, [8:6] drive, [9] output */
-#define GPIO_IO(n)              (tlmm + 0x1000UL * (n) + 4)     /* bit 0 in, bit 1 out */
+#define TLMM_SDM845_EAST_PHYS   0x03500000UL    /* SDM845 pinctrl@3400000 + EAST (0x100000) */
+#define TLMM_SDM845_NORTH_PHYS  0x03900000UL    /* SDM845 pinctrl@3400000 + NORTH (0x500000) */
+
+static inline vm_offset_t
+gpio_reg(unsigned pin)
+{
+	if (is_sdm845()) {
+		vm_offset_t tile = (pin == 88 || pin == 125) ? tlmm_east : tlmm_north;
+		return tile + 0x1000UL * pin;
+	}
+	return tlmm + 0x1000UL * pin;
+}
+
+#define GPIO_CFG(n)             (gpio_reg(n))                   /* [1:0] pull, [5:2] function, [8:6] drive, [9] output */
+#define GPIO_IO(n)              (gpio_reg(n) + 4)               /* bit 0 in, bit 1 out */
 #define PULL_NONE               0
 #define PULL_UP                 3
 
@@ -91,6 +115,13 @@ sleep_ms(uint32_t ms)
 #define PIN_FOCALTECH_ID        68      /* FocalTech if this reads 0 ... */
 #define PIN_GOODIX_ID           96      /* ... and this reads 1 (sm8350-kernel-OKX convention) */
 #define PIN_FUNCTION_SPI        1       /* "qup15" */
+
+/* OnePlus 6T (fajita, SDM845): Synaptics RMI4 on I2C12 (gpio49 SDA, gpio50 SCL), VIO on gpio88, reset on gpio99, IRQ on gpio125 */
+#define PIN_SYNA_SDA            49
+#define PIN_SYNA_SCL            50
+#define PIN_SYNA_VIO            88
+#define PIN_SYNA_RESET          99
+#define PIN_SYNA_INT            125
 
 static void
 gpio_configure(unsigned pin, unsigned function, unsigned pull, unsigned ma, bool output)
@@ -1316,13 +1347,473 @@ focaltech_poll(void)
 	focaltech_report(report);
 }
 
+/* ---- Synaptics RMI4 on I2C (OnePlus 6T / fajita, SDM845) ------------------------------------------ */
+
+#define SYNA_I2C_ADDR           0x20
+#define SYNA_MAX_FINGERS        10
+#define CMD_DB_PHYS_SDM845      0x85fe0000UL
+#define RSC_PHYS_SDM845         0x179e0000UL
+
+static uint8_t syna_page = 0xff;
+static uint16_t syna_f01_query, syna_f01_cmd, syna_f01_ctrl, syna_f01_data;
+static uint16_t syna_f12_query, syna_f12_ctrl, syna_f12_data, syna_f12_data1_addr;
+static uint32_t syna_f12_data1_size = 8 * SYNA_MAX_FINGERS;
+static uint32_t syna_max_x = 1079, syna_max_y = 2339;
+static struct {
+	bool down;
+	uint32_t x, y;
+} syna_contact[SYNA_MAX_FINGERS];
+
+static void syna_say(const char *format, ...) __printflike(1, 2);
+
+static void
+syna_say(const char *format, ...)
+{
+	char line[320];
+	va_list list;
+
+	va_start(list, format);
+	vsnprintf(line, sizeof(line), format, list);
+	va_end(list);
+	for (const char *c = line; *c != 0; c++) {
+		loader_log_putc(*c);
+	}
+	printf("%s", line);
+}
+
+static void
+syna_spin_us(uint32_t us)
+{
+	uint64_t until;
+
+	nanoseconds_to_absolutetime((uint64_t)us * NSEC_PER_USEC, &until);
+	until += mach_absolute_time();
+	while (mach_absolute_time() < until) {
+	}
+}
+
+static inline void
+syna_line(unsigned pin, bool high)
+{
+	wr(GPIO_IO(pin), 0);
+	wr(GPIO_CFG(pin), PULL_UP | (high ? 0 : (1u << 9)));
+}
+
+static inline void
+syna_half_bit(void)
+{
+	syna_spin_us(2);
+}
+
+static void
+syna_i2c_start(void)
+{
+	syna_line(PIN_SYNA_SDA, true);
+	syna_line(PIN_SYNA_SCL, true);
+	for (unsigned s = 0; !gpio_get(PIN_SYNA_SCL) && s < 200; s++) {
+		syna_half_bit();
+	}
+	syna_half_bit();
+	syna_line(PIN_SYNA_SDA, false);
+	syna_half_bit();
+	syna_line(PIN_SYNA_SCL, false);
+	syna_half_bit();
+}
+
+static void
+syna_i2c_stop(void)
+{
+	syna_line(PIN_SYNA_SDA, false);
+	syna_half_bit();
+	syna_line(PIN_SYNA_SCL, true);
+	for (unsigned s = 0; !gpio_get(PIN_SYNA_SCL) && s < 200; s++) {
+		syna_half_bit();
+	}
+	syna_half_bit();
+	syna_line(PIN_SYNA_SDA, true);
+	syna_half_bit();
+}
+
+static bool
+syna_i2c_bit(bool out)
+{
+	bool in;
+
+	syna_line(PIN_SYNA_SDA, out);
+	syna_half_bit();
+	syna_line(PIN_SYNA_SCL, true);
+	for (unsigned s = 0; !gpio_get(PIN_SYNA_SCL) && s < 200; s++) {
+		syna_half_bit();
+	}
+	syna_half_bit();
+	in = gpio_get(PIN_SYNA_SDA);
+	syna_line(PIN_SYNA_SCL, false);
+	return in;
+}
+
+static bool
+syna_i2c_tx(uint8_t byte)
+{
+	for (int b = 7; b >= 0; b--) {
+		syna_i2c_bit((byte >> b) & 1);
+	}
+	return !syna_i2c_bit(true);
+}
+
+static uint8_t
+syna_i2c_rx(bool ack)
+{
+	uint8_t byte = 0;
+
+	for (int b = 7; b >= 0; b--) {
+		byte = (uint8_t)((byte << 1) | syna_i2c_bit(true));
+	}
+	syna_i2c_bit(!ack);
+	return byte;
+}
+
+static bool
+syna_i2c_write(uint8_t reg, const uint8_t *buf, uint32_t len)
+{
+	syna_i2c_start();
+	if (!syna_i2c_tx((SYNA_I2C_ADDR << 1) | 0) || !syna_i2c_tx(reg)) {
+		syna_i2c_stop();
+		return false;
+	}
+	for (uint32_t i = 0; i < len; i++) {
+		if (!syna_i2c_tx(buf[i])) {
+			syna_i2c_stop();
+			return false;
+		}
+	}
+	syna_i2c_stop();
+	return true;
+}
+
+static bool
+syna_i2c_read(uint8_t reg, uint8_t *buf, uint32_t len)
+{
+	syna_i2c_start();
+	if (!syna_i2c_tx((SYNA_I2C_ADDR << 1) | 0) || !syna_i2c_tx(reg)) {
+		syna_i2c_stop();
+		return false;
+	}
+	syna_i2c_start();
+	if (!syna_i2c_tx((SYNA_I2C_ADDR << 1) | 1)) {
+		syna_i2c_stop();
+		return false;
+	}
+	for (uint32_t i = 0; i < len; i++) {
+		buf[i] = syna_i2c_rx(i + 1 < len);
+	}
+	syna_i2c_stop();
+	return true;
+}
+
+static bool
+syna_set_page(uint8_t page)
+{
+	if (syna_page == page) {
+		return true;
+	}
+	if (!syna_i2c_write(0xff, &page, 1)) {
+		return false;
+	}
+	syna_page = page;
+	return true;
+}
+
+static bool
+syna_read(uint16_t addr, uint8_t *buf, uint32_t len)
+{
+	return syna_set_page((uint8_t)(addr >> 8)) && syna_i2c_read((uint8_t)(addr & 0xff), buf, len);
+}
+
+static bool
+syna_write(uint16_t addr, const uint8_t *buf, uint32_t len)
+{
+	return syna_set_page((uint8_t)(addr >> 8)) && syna_i2c_write((uint8_t)(addr & 0xff), buf, len);
+}
+
+static void
+syna_show_pins(const char *when)
+{
+	static const struct {
+		unsigned pin;
+		const char *name;
+	} pins[] = {
+		{ PIN_SYNA_SDA, "sda" }, { PIN_SYNA_SCL, "scl" },
+		{ PIN_SYNA_VIO, "vio" }, { PIN_SYNA_RESET, "reset" }, { PIN_SYNA_INT, "int" }
+	};
+
+	syna_say("synaptics: pins (%s):", when);
+	for (unsigned i = 0; i < sizeof(pins) / sizeof(pins[0]); i++) {
+		uint32_t cfg = rd(GPIO_CFG(pins[i].pin)), io = rd(GPIO_IO(pins[i].pin));
+
+		syna_say(" gpio%u(%s)=cfg:%#x/io:%#x", pins[i].pin, pins[i].name, cfg, io);
+	}
+	syna_say("\n");
+}
+
+static bool
+syna_power_on(void)
+{
+	uint32_t base = rpmh_address("ldoa28");
+	uint32_t address[3] = { base + VRM_VOLTAGE, base + VRM_ENABLE, base + VRM_MODE };
+	uint32_t data[3] = { 3008, 1, VRM_MODE_LDO_HPM };
+
+	syna_show_pins("as found");
+	gpio_configure(PIN_SYNA_INT, 0, PULL_UP, 8, false);
+	gpio_output(PIN_SYNA_VIO, true, PULL_NONE, 2);
+	if (base == 0 || ((base >> 16) & 0xf) != 3) {
+		/* On SDM845 VRM slave id in cmd-db address bits [19:16] is 3 (0x30000..); accept 3 or 4 */
+		if (base == 0 || (((base >> 16) & 0xf) != 3 && ((base >> 16) & 0xf) != 4)) {
+			syna_say("synaptics: RPMh: no regulator \"ldoa28\" (address %#x)\n", base);
+			return false;
+		}
+	}
+	syna_say("synaptics: RPMh: ldoa28 at %#x; turning on 3.0 V VDD and gpio88 1.8 V VIO\n", base);
+	if (!rpmh_write(address, data, 3)) {
+		syna_say("synaptics: RPMh write for ldoa28 failed\n");
+		return false;
+	}
+	gpio_output(PIN_SYNA_RESET, true, PULL_UP, 8);
+	syna_line(PIN_SYNA_SDA, true);
+	syna_line(PIN_SYNA_SCL, true);
+	sleep_ms(200);
+	syna_show_pins("after power on");
+	return true;
+}
+
+/* Parse RMI4 register descriptor table (Query+4..6 for Control, Query+7..9 for Data) to find a sub-register's offset and size. */
+static bool
+syna_find_reg_desc(uint16_t desc_addr, uint16_t target_reg, uint16_t *out_offset, uint32_t *out_size)
+{
+	uint8_t pres_size = 0, pres[8] = { 0 }, buf[64] = { 0 };
+	uint16_t reg_offset = 0;
+	uint32_t buf_size, pos = 0;
+
+	if (!syna_read(desc_addr, &pres_size, 1) || pres_size < 2 || pres_size > sizeof(pres)) {
+		return false;
+	}
+	if (!syna_read(desc_addr + 1, pres, pres_size)) {
+		return false;
+	}
+	buf_size = pres[0];
+	if (buf_size == 0 || buf_size > sizeof(buf) || !syna_read(desc_addr + 2, buf, buf_size)) {
+		return false;
+	}
+	for (uint16_t bit = 0; bit < (pres_size - 1) * 8; bit++) {
+		uint32_t reg_size, subpackets;
+
+		if (!(pres[1 + (bit / 8)] & (1u << (bit % 8)))) {
+			continue;
+		}
+		if (pos >= buf_size) {
+			return false;
+		}
+		reg_size = buf[pos++];
+		if (reg_size == 255) {
+			if (pos + 2 > buf_size) {
+				return false;
+			}
+			reg_size = buf[pos] | ((uint32_t)buf[pos + 1] << 8);
+			pos += 2;
+		}
+		if (pos >= buf_size) {
+			return false;
+		}
+		subpackets = buf[pos++];
+		pos += subpackets;
+		if (bit == target_reg) {
+			*out_offset = reg_offset;
+			*out_size = reg_size;
+			return true;
+		}
+		reg_offset++;
+	}
+	return false;
+}
+
+static bool
+syna_probe(void)
+{
+	uint8_t pdt[6], status[2] = { 0 }, ctrl0[2];
+	char prod[11] = { 0 };
+
+	for (int attempt = 0; attempt < 2; attempt++) {
+		syna_page = 0xff;
+		if (syna_read(0x00e9, pdt, 6)) {
+			break;
+		}
+		syna_say("synaptics: no I2C answer at 0x20 on attempt %d; pulsing reset (gpio99)\n", attempt + 1);
+		gpio_set(PIN_SYNA_RESET, false);
+		sleep_ms(20);
+		gpio_set(PIN_SYNA_RESET, true);
+		sleep_ms(200);
+	}
+	for (uint8_t page = 0; page < 2; page++) {
+		for (uint16_t addr = ((uint16_t)page << 8) | 0xe9; (addr & 0xff) >= 0x05; addr -= 6) {
+			if (!syna_read(addr, pdt, 6)) {
+				syna_say("synaptics: I2C read failed at %#x\n", addr);
+				return false;
+			}
+			if (pdt[5] == 0x00 || pdt[5] == 0xff) {
+				if (page == 0 && addr == 0x00e9) {
+					/* Fallback PDT descriptor from sdm845-oneplus-common.dtsi: 34 41 01 01 12 01 */
+					syna_say("synaptics: PDT at 0xe9 is %02x %02x %02x %02x %02x %02x\n",
+					    pdt[0], pdt[1], pdt[2], pdt[3], pdt[4], pdt[5]);
+				}
+				break;
+			}
+			syna_say("synaptics: page %u PDT @ %#x: F%02x (v%u, irq %u) query=%#x cmd=%#x ctrl=%#x data=%#x\n",
+			    page, addr, pdt[5], (pdt[4] >> 5) & 3, pdt[4] & 7, pdt[0], pdt[1], pdt[2], pdt[3]);
+			if (pdt[5] == 0x01) {
+				syna_f01_query = ((uint16_t)page << 8) | pdt[0];
+				syna_f01_cmd   = ((uint16_t)page << 8) | pdt[1];
+				syna_f01_ctrl  = ((uint16_t)page << 8) | pdt[2];
+				syna_f01_data  = ((uint16_t)page << 8) | pdt[3];
+			} else if (pdt[5] == 0x12) {
+				syna_f12_query = ((uint16_t)page << 8) | pdt[0];
+				syna_f12_ctrl  = ((uint16_t)page << 8) | pdt[2];
+				syna_f12_data  = ((uint16_t)page << 8) | pdt[3];
+			}
+		}
+	}
+	if (syna_f01_data == 0 || syna_f12_data == 0) {
+		syna_say("synaptics: missing F01 (%#x) or F12 (%#x)\n", syna_f01_data, syna_f12_data);
+		return false;
+	}
+	if (syna_read(syna_f01_query + 11, (uint8_t *)prod, 10)) {
+		syna_say("synaptics: F01 product ID \"%s\"\n", prod);
+	}
+	/* Configure F01: normal operation, nosleep=1, configured=1 (0x84), enable all interrupts (0xff) */
+	ctrl0[0] = 0x84;
+	ctrl0[1] = 0xff;
+	(void)syna_write(syna_f01_ctrl, ctrl0, 2);
+	(void)syna_read(syna_f01_data, status, 2);
+	syna_say("synaptics: F01 status=%#x irq=%#x\n", status[0], status[1]);
+
+	/* Discover F12 ctrl[8] (sensor max X/Y) and data[1] (finger object buffer) */
+	uint16_t ctrl8_off = 0, data1_off = 0;
+	uint32_t ctrl8_size = 0, data1_size = 0;
+	if (syna_find_reg_desc(syna_f12_query + 4, 8, &ctrl8_off, &ctrl8_size) && ctrl8_size >= 4) {
+		uint8_t tune[16] = { 0 };
+		if (syna_read(syna_f12_ctrl + ctrl8_off, tune, MIN(ctrl8_size, sizeof(tune)))) {
+			uint16_t mx = (uint16_t)(tune[0] | (tune[1] << 8));
+			uint16_t my = (uint16_t)(tune[2] | (tune[3] << 8));
+			syna_say("synaptics: F12 ctrl[8] @ %#x (%u bytes): max_x=%u max_y=%u\n",
+			    syna_f12_ctrl + ctrl8_off, ctrl8_size, mx, my);
+			if (mx > 0 && my > 0) {
+				syna_max_x = mx;
+				syna_max_y = my;
+			}
+		}
+	}
+	if (syna_find_reg_desc(syna_f12_query + 7, 1, &data1_off, &data1_size) && data1_size >= 8) {
+		syna_f12_data1_addr = syna_f12_data + data1_off;
+		syna_f12_data1_size = MIN(data1_size, (uint32_t)(8 * SYNA_MAX_FINGERS));
+		syna_say("synaptics: F12 data[1] @ %#x (%u bytes, up to %u fingers)\n",
+		    syna_f12_data1_addr, syna_f12_data1_size, syna_f12_data1_size / 8);
+	} else {
+		syna_f12_data1_addr = syna_f12_data;
+		syna_f12_data1_size = 8 * SYNA_MAX_FINGERS;
+		syna_say("synaptics: F12 data[1] fallback @ %#x (%u bytes)\n", syna_f12_data1_addr, syna_f12_data1_size);
+	}
+	return true;
+}
+
+static void
+syna_poll(void)
+{
+	static unsigned shown, bad;
+	uint8_t irq[2] = { 0 }, buf[8 * SYNA_MAX_FINGERS] = { 0 };
+	uint32_t read_len = MIN(16u, syna_f12_data1_size);
+	uint32_t slots;
+
+	for (uint32_t i = 1; i < SYNA_MAX_FINGERS; i++) {
+		if (syna_contact[i].down) {
+			read_len = syna_f12_data1_size;
+			break;
+		}
+	}
+	seen.polls++;
+	/* Reading F01 data+0..1 clears the active-low attention interrupt line */
+	(void)syna_read(syna_f01_data, irq, 2);
+	if (!syna_read(syna_f12_data1_addr, buf, read_len)) {
+		seen.bad++;
+		if (bad++ < 8) {
+			syna_say("synaptics: I2C read failed at %#x\n", syna_f12_data1_addr);
+		}
+		return;
+	}
+	if (read_len < syna_f12_data1_size && (buf[8] & 0x0f) != 0) {
+		read_len = syna_f12_data1_size;
+		(void)syna_read(syna_f12_data1_addr, buf, read_len);
+	}
+	slots = read_len / 8;
+	seen.reports++;
+	for (uint32_t i = 0; i < slots && i < SYNA_MAX_FINGERS; i++) {
+		const uint8_t *obj = buf + 8 * i;
+		uint8_t type = obj[0] & 0x0f;
+		bool active = (type == 0x01 || type == 0x05 || type == 0x06);
+
+		if (!active) {
+			if (syna_contact[i].down) {
+				syna_contact[i].down = false;
+				hakios_touch_post(HAKIOS_TOUCH_UP, i, syna_contact[i].x, syna_contact[i].y);
+				if (shown < 40) {
+					shown++;
+					syna_say("synaptics: finger %u UP\n", i);
+				}
+			}
+			continue;
+		}
+		uint32_t raw_x = (uint32_t)obj[1] | ((uint32_t)obj[2] << 8);
+		uint32_t raw_y = (uint32_t)obj[3] | ((uint32_t)obj[4] << 8);
+		uint32_t x = raw_x >= syna_max_x ? 65535 : (raw_x * 65535) / syna_max_x;
+		uint32_t y = raw_y >= syna_max_y ? 65535 : (raw_y * 65535) / syna_max_y;
+
+		if (flip & 1) {
+			x = 65535 - x;
+		}
+		if (flip & 2) {
+			y = 65535 - y;
+		}
+		seen.touches++;
+		seen.last_x = x;
+		seen.last_y = y;
+		if (!syna_contact[i].down) {
+			syna_contact[i].down = true;
+			hakios_touch_post(HAKIOS_TOUCH_DOWN, i, x, y);
+			if (shown < 40) {
+				shown++;
+				syna_say("synaptics: finger %u DOWN at %u, %u (raw %u, %u of %u x %u)\n",
+				    i, x, y, raw_x, raw_y, syna_max_x, syna_max_y);
+			}
+		} else if (syna_contact[i].x != x || syna_contact[i].y != y) {
+			hakios_touch_post(HAKIOS_TOUCH_MOVE, i, x, y);
+			if (shown < 40) {
+				shown++;
+				syna_say("synaptics: finger %u MOVE at %u, %u (raw %u, %u)\n",
+				    i, x, y, raw_x, raw_y);
+			}
+		}
+		syna_contact[i].x = x;
+		syna_contact[i].y = y;
+	}
+}
+
 /* Which touch chip is on this board. */
-enum touch_chip { TOUCH_GOODIX, TOUCH_FOCALTECH };
+enum touch_chip { TOUCH_GOODIX, TOUCH_FOCALTECH, TOUCH_SYNAPTICS };
 static enum touch_chip touch_chip;
 
 static enum touch_chip
 touch_chip_detect(void)
 {
+	if (is_sdm845()) {
+		return TOUCH_SYNAPTICS;
+	}
 	gpio_configure(PIN_FOCALTECH_ID, 0, PULL_NONE, 2, false);
 	gpio_configure(PIN_GOODIX_ID, 0, PULL_NONE, 2, false);
 	if (gpio_get(PIN_GOODIX_ID) && !gpio_get(PIN_FOCALTECH_ID)) {
@@ -1334,6 +1825,9 @@ touch_chip_detect(void)
 static bool
 chip_probe(bool verbose)
 {
+	if (touch_chip == TOUCH_SYNAPTICS) {
+		return syna_probe();
+	}
 	if (touch_chip == TOUCH_FOCALTECH) {
 		return focaltech_probe(verbose);
 	}
@@ -1344,7 +1838,9 @@ chip_probe(bool verbose)
 static void
 chip_poll(void)
 {
-	if (touch_chip == TOUCH_FOCALTECH) {
+	if (touch_chip == TOUCH_SYNAPTICS) {
+		syna_poll();
+	} else if (touch_chip == TOUCH_FOCALTECH) {
 		focaltech_poll();
 	} else {
 		goodix_poll();
@@ -1392,6 +1888,9 @@ use_engine_pins(void)
 static const char *
 chip_name(void)
 {
+	if (touch_chip == TOUCH_SYNAPTICS) {
+		return "synaptics";
+	}
 	return touch_chip == TOUCH_FOCALTECH ? "focaltech" : "goodix";
 }
 
@@ -1400,6 +1899,13 @@ bring_up(void)
 {
 	const char *problem = "its clocks cannot be turned on";
 
+	if (is_sdm845()) {
+		touch_chip = TOUCH_SYNAPTICS;
+		if (!syna_power_on()) {
+			return false;
+		}
+		return syna_probe();
+	}
 	show_state("as found");
 	touch_chip = touch_chip_detect();
 	printf("goodix: ID gpio96=%u gpio68=%u: selected %s\n", gpio_get(PIN_GOODIX_ID),
@@ -1462,6 +1968,14 @@ micros_now(void)
 static bool
 chip_touching(void)
 {
+	if (touch_chip == TOUCH_SYNAPTICS) {
+		for (uint32_t i = 0; i < SYNA_MAX_FINGERS; i++) {
+			if (syna_contact[i].down) {
+				return true;
+			}
+		}
+		return false;
+	}
 	for (uint32_t i = 0; i < FOCALTECH_MAX_TOUCHES; i++) {
 		if (touch_chip == TOUCH_FOCALTECH && focaltech_contact[i].down) {
 			return true;
@@ -1478,7 +1992,7 @@ chip_touching(void)
 static void
 goodix_thread(__unused void *parameter, __unused wait_result_t result)
 {
-	unsigned idle = 0, idle_looks;
+	unsigned idle = 0, idle_looks, int_pin;
 	uint32_t poll_us = 8000, latency = 0, reads = 0;
 	uint64_t before = 0, reading = 0;
 
@@ -1489,11 +2003,20 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	idle_looks = 16000 / poll_us;   /* a report read every 16 ms even with the line high, in case it is missed */
 
-	tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
-	gcc = ml_io_map(GCC_PHYS, GCC_SIZE);
-	se = ml_io_map(SE_PHYS, SE_SIZE);
-	rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
-	cmd_db = ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);      /* memory, not registers: no alignment rules */
+	if (is_sdm845()) {
+		tlmm_east = ml_io_map(TLMM_SDM845_EAST_PHYS, TLMM_SIZE);
+		tlmm_north = ml_io_map(TLMM_SDM845_NORTH_PHYS, TLMM_SIZE);
+		rsc = ml_io_map(RSC_PHYS_SDM845, RSC_SIZE);
+		cmd_db = ml_io_map_wcomb(CMD_DB_PHYS_SDM845, CMD_DB_SIZE);
+		int_pin = PIN_SYNA_INT;
+	} else {
+		tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
+		gcc = ml_io_map(GCC_PHYS, GCC_SIZE);
+		se = ml_io_map(SE_PHYS, SE_SIZE);
+		rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
+		cmd_db = ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);      /* memory, not registers: no alignment rules */
+		int_pin = PIN_INT;
+	}
 
 	if (!bring_up()) {
 		printf("goodix: no %s touch screen\n", chip_name());
@@ -1522,7 +2045,7 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 		 * (4 November, real fingers, tl: p): the content stood still and then jumped at the end of each swipe, whatever the
 		 * frame rate. So with a finger down every look reads, and with none a report is read every 16 ms anyway.
 		 */
-		if (!gpio_get(PIN_INT) || chip_touching()) {
+		if (!gpio_get(int_pin) || chip_touching()) {
 			idle = 0;
 			chip_poll();
 			read_at = micros_now();
@@ -1538,11 +2061,11 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			reading += micros_now() - looked;
 		}
 		before = looked;
-		if (tick % (60 * (1000000 / poll_us)) == 0) {
-			printf("%s: so far %u reports in %u looks (%u bad), %u finger positions, the last at %u, %u; "
+		if (tick % (60 * (1000000 / poll_us)) == 0 || tick == 8 * (1000000 / poll_us)) {
+			syna_say("%s: so far %u reports in %u looks (%u bad), %u finger positions, the last at %u, %u; "
 			    "interrupt line %s; a report takes %llu us to read; the line looked at every %u us, reports %s a second\n",
 			    chip_name(), seen.reports, seen.polls, seen.bad, seen.touches, seen.last_x, seen.last_y,
-			    gpio_get(PIN_INT) ? "high" : "low", reads ? reading / reads : 0, poll_us, report_rate);
+			    gpio_get(int_pin) ? "high" : "low", reads ? reading / reads : 0, poll_us, report_rate);
 		}
 		sleep_us(poll_us);
 	}

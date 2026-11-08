@@ -6,7 +6,7 @@ driver BATTERY
 	file    bsd/dev/hakios.battery.c
 	file    iokit/Kernel/hakios.battery.cpp iokitcpp
 	help    the battery: kern.hakios.battery_*, and HakiosBattery, the IOPMPowerSource Darwin reads the charge from
-	help    (the state comes from the audio DSP's battery manager, with adsp=1)
+	help    (audio DSP, firmware cache, or a device-local fuel-gauge backend; no charging-policy changes)
 
 driver CPUFREQ
 	file    bsd/dev/hakios.cpufreq.c

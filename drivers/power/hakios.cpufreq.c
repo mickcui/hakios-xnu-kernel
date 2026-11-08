@@ -60,8 +60,24 @@ tell(const char *format, ...)
 #define EPSS_FREQ_TABLE         0x100           /* a word per row: [31:30] clock source, [7:0] multiple of 19.2 MHz */
 #define EPSS_TABLE_ROWS         40
 #define EPSS_PERF_STATE         0x320           /* the row that is wanted */
+#define OSM_DOMAIN0_PHYS        0x17d43000UL    /* SDM845 ("qcom,cpufreq-hw"): two groups of 0x1400, 32-byte LUT rows */
+#define OSM_DOMAIN1_PHYS        0x17d45800UL
+#define OSM_DOMAIN_SIZE         0x1400UL
+#define OSM_FREQ_TABLE          0x110
+#define OSM_ROW_STRIDE          32
+#define OSM_PERF_STATE          0x920
 #define XO_KHZ                  19200
 #define ALTERNATE_KHZ           300000          /* source 0: a fixed 300 MHz */
+
+static bool
+is_sdm845(void)
+{
+	uint64_t midr = __builtin_arm_rsr64("MIDR_EL1");
+	uint32_t impl = (uint32_t)(midr >> 24) & 0xff;
+	uint32_t part = (uint32_t)(midr >> 4) & 0xfff;
+
+	return (impl == 0x51 && (part == 0x802 || part == 0x803)) || PE_state.video.v_baseAddr == 0x9d400000UL;
+}
 
 /* How fast a simple loop runs, in thousands of iterations per millisecond. */
 static uint32_t
@@ -83,28 +99,40 @@ domain_of(uint32_t phys_id)
 {
 	uint32_t core = (phys_id >> 8) & 0xff;
 
+	if (is_sdm845()) {
+		return core < 4 ? 0 : 1;
+	}
 	return core < 4 ? 0 : core < 7 ? 1 : 2;
 }
 
 static void
 raise_domain(uint32_t domain, uint32_t cores)
 {
-	uint32_t top = 0, top_khz = 0, was;
+	bool sdm845 = is_sdm845();
+	uint32_t top = 0, top_khz = 0, prev_entry = 0, was;
+	uint32_t freq_table = sdm845 ? OSM_FREQ_TABLE : EPSS_FREQ_TABLE;
+	uint32_t row_stride = sdm845 ? OSM_ROW_STRIDE : 4;
+	uint32_t perf_state = sdm845 ? OSM_PERF_STATE : EPSS_PERF_STATE;
 	vm_offset_t base;
 
-	base = ml_io_map(EPSS_PHYS + domain * EPSS_DOMAIN_SIZE, EPSS_DOMAIN_SIZE);
+	if (sdm845) {
+		base = ml_io_map(domain == 0 ? OSM_DOMAIN0_PHYS : OSM_DOMAIN1_PHYS, OSM_DOMAIN_SIZE);
+	} else {
+		base = ml_io_map(EPSS_PHYS + domain * EPSS_DOMAIN_SIZE, EPSS_DOMAIN_SIZE);
+	}
 	for (uint32_t row = 0; row < EPSS_TABLE_ROWS; row++) {
-		uint32_t entry = *(volatile uint32_t *)(base + EPSS_FREQ_TABLE + 4 * row);
+		uint32_t entry = *(volatile uint32_t *)(base + freq_table + row_stride * row);
 		uint32_t khz = (entry >> 30) ? XO_KHZ * (entry & 0xff) : ALTERNATE_KHZ;
 
-		if (row > 0 && khz <= top_khz) {
+		if (row > 0 && (entry == prev_entry || khz < top_khz || (!sdm845 && khz <= top_khz))) {
 			break;                  /* the table ends by repeating its last row */
 		}
+		prev_entry = entry;
 		top = row;
 		top_khz = khz;
 	}
-	was = *(volatile uint32_t *)(base + EPSS_PERF_STATE);
-	*(volatile uint32_t *)(base + EPSS_PERF_STATE) = top;
+	was = *(volatile uint32_t *)(base + perf_state);
+	*(volatile uint32_t *)(base + perf_state) = top;
 	delay_for_interval(20, NSEC_PER_MSEC);
 	tell("cpufreq: group %u (%u of our cores): row %u -> %u of the frequency table, %u MHz\n", domain, cores, was, top,
 	    top_khz / 1000);
@@ -307,8 +335,15 @@ load_start(void)
  * together get no more from memory than one alone: 12 GB/s; nobody here votes for more.)
  */
 #define CMD_DB_PHYS             0x80860000UL
+#define CMD_DB_PHYS_SDM845      0x85fe0000UL
 #define CMD_DB_SIZE             0x20000UL
 #define CMD_DB_BCM              5               /* the kind of resource in a slave's id: bus clock managers */
+
+static vm_offset_t
+cmd_db_pa(void)
+{
+	return is_sdm845() ? CMD_DB_PHYS_SDM845 : CMD_DB_PHYS;
+}
 
 struct cmd_db_slave {
 	uint16_t id, header_offset, data_offset, count, version, reserved[3];
@@ -345,7 +380,7 @@ static void
 ddr_look(void)
 {
 	/* (memory, not registers: mapped so that reads of any size and alignment are allowed) */
-	const struct cmd_db_header *db = (const struct cmd_db_header *)ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);
+	const struct cmd_db_header *db = (const struct cmd_db_header *)ml_io_map_wcomb(cmd_db_pa(), CMD_DB_SIZE);
 
 	if (db->magic[0] != 0xdb || db->magic[1] != 0x30 || db->magic[2] != 0x03 || db->magic[3] != 0x0c) {
 		tell("ddr: no command database\n");
@@ -381,15 +416,22 @@ ddr_look(void)
  * above -- the bandwidth it asked for, and that is in force whenever the processors are awake.
  */
 #define RSC_PHYS                0x18220000UL
+#define RSC_PHYS_SDM845         0x179e0000UL
 #define RSC_SIZE                0x10000UL
 #define RSC_TCS(n, reg)         (0xd00 + 0x2a0 * (n) + (reg))
 #define RSC_TCS_COUNT           9
 #define RSC_CMDS                16
 
+static vm_offset_t
+rsc_pa(void)
+{
+	return is_sdm845() ? RSC_PHYS_SDM845 : RSC_PHYS;
+}
+
 static void
 ddr_slots(void)
 {
-	vm_offset_t rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
+	vm_offset_t rsc = ml_io_map(rsc_pa(), RSC_SIZE);
 
 	for (unsigned t = 0; t < RSC_TCS_COUNT; t++) {
 		uint32_t enabled = *(volatile uint32_t *)(rsc + RSC_TCS(t, 0x1c));
@@ -440,7 +482,7 @@ static bool ddr_voted;
 static uint32_t
 cmd_db_address(const char *name)
 {
-	const struct cmd_db_header *db = (const struct cmd_db_header *)ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);
+	const struct cmd_db_header *db = (const struct cmd_db_header *)ml_io_map_wcomb(cmd_db_pa(), CMD_DB_SIZE);
 	char id[8] = { 0 };
 
 	if (db->magic[0] != 0xdb || db->magic[1] != 0x30 || db->magic[2] != 0x03 || db->magic[3] != 0x0c) {
@@ -530,7 +572,7 @@ ddr_raise(void)
 		tell("ddr: no vote (MC0 %#x, SH0 %#x, ACV %#x, vote %u)\n", ddr_mc0, ddr_sh0, ddr_acv, vote);
 		return;
 	}
-	ddr_rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
+	ddr_rsc = ml_io_map(rsc_pa(), RSC_SIZE);
 	ddr_voted = ddr_vote(vote);
 	tell("ddr: memory bandwidth vote %u on MC0 (%#x) and SH0 (%#x)%s\n", vote, ddr_mc0, ddr_sh0, ddr_voted ? "" : ": FAILED");
 }

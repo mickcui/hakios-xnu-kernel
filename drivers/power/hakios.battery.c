@@ -1,11 +1,13 @@
 /*
- * Battery monitor for Xiaomi redwood (POCO X5 Pro).
+ * Common battery telemetry and Darwin reporting (redwood firmware/DSP; fajita local gauge).
  *
  * The phone selects PM7325B and qcom,battery-charger over PMIC GLINK/ADSP, not
  * the local PM7250B/QG layout.  The resident UEFI contains the matching
  * Qualcomm charger drivers.  xnuloader owns that firmware context on core 0,
  * polls it, and publishes a read-only cache; XNU only consumes that cache.
  * Charger limits and JEITA protection therefore remain firmware-owned.
+ * On fajita, battery=1 battery_bq=1 selects the device-local BQ274xx measurements instead;
+ * that backend reads only, and does not implement or alter a charging policy.
  */
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -42,6 +44,13 @@ static int battery_soc_percent = -1, battery_voltage_mv = -1, battery_current_ma
 static int battery_temperature_c = -273, battery_present, battery_charger_present;
 static int battery_charging, battery_soc_estimated, battery_charger_action = -1;
 static uint64_t battery_updates, battery_failures;
+static int battery_valid, battery_source_gauge;
+
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_valid, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &battery_valid, 0, "1 when the latest battery sample is valid");
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_from_gauge, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &battery_source_gauge, 0, "1 when telemetry is from the local fuel gauge, not the DSP");
 
 /* for others in the kernel (the flashlight's thermal guard): -273 while it is not known */
 int
@@ -56,7 +65,7 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, battery_soc, CTLFLAG_RD | CTLFLAG_LOCKED,
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_voltage_mv, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_voltage_mv, 0, "battery voltage in millivolts, or -1 if unknown");
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_current_ma, CTLFLAG_RD | CTLFLAG_LOCKED,
-    &battery_current_ma, 0, "battery current reported by Qualcomm firmware, in milliamps");
+    &battery_current_ma, 0, "battery current in milliamps, positive while taking charge");
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_temperature_c, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_temperature_c, 0, "battery temperature reported by Qualcomm firmware, in Celsius");
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_present, CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -98,6 +107,7 @@ battery_poll(void)
 		battery_failures++;
 		return;
 	}
+	battery_valid = 1;
 	battery_soc_percent = sample.soc_percent;
 	battery_voltage_mv = (sample.flags & LOADER_BATTERY_VOLTAGE_VALID) ? sample.voltage_mv : -1;
 	battery_current_ma = sample.current_ma;
@@ -128,8 +138,8 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, battery_from_dsp, CTLFLAG_RD | CTLFLAG_LOCKED
 
 extern void HakiosBatteryReport(const void *state, unsigned size);     /* drivers/power/hakios.battery.cpp */
 
-void
-hakios_battery_report(const struct hakios_battery_state *b)
+static void
+battery_report(const struct hakios_battery_state *b, bool from_dsp)
 {
 	/* (rounded in 64 bits: the DSP's value near INT32_MAX plus 50 would overflow an int, and a full battery would read 0%) */
 	int percent = (int)(((int64_t)b->percent_hundredths + 50) / 100);
@@ -138,7 +148,8 @@ hakios_battery_report(const struct hakios_battery_state *b)
 	battery_voltage_mv = b->voltage_uv / 1000;
 	battery_current_ma = b->current_ua / 1000;
 	/* (in 64 bits for the same reason: an overflow here would make a hot battery read as cold) */
-	battery_temperature_c = (int)(((int64_t)b->temperature_hundredths + 50) / 100);
+	int64_t temperature = b->temperature_hundredths;
+	battery_temperature_c = (int)(temperature >= 0 ? (temperature + 50) / 100 : -((-temperature + 50) / 100));
 	battery_present = b->present != 0;
 	battery_charger_present = b->external != 0;
 	battery_charging = b->status == 1;      /* POWER_SUPPLY_STATUS_CHARGING */
@@ -153,9 +164,50 @@ hakios_battery_report(const struct hakios_battery_state *b)
 	if (b->cycles > 0) {
 		battery_cycles = b->cycles;
 	}
-	battery_source_dsp = 1;
+	battery_source_dsp = from_dsp;
+	battery_source_gauge = !from_dsp;
+	battery_valid = 1;
 	battery_updates++;
 	HakiosBatteryReport(b, sizeof(*b));
+}
+
+void
+hakios_battery_report(const struct hakios_battery_state *b)
+{
+	battery_report(b, true);
+}
+
+/* Device-local gauge backend. Its driver validates every measurement before reporting. */
+void hakios_battery_report_gauge(const struct hakios_battery_state *b);
+void hakios_battery_gauge_unavailable(void);
+void hakios_battery_quiesce(void);
+extern void HakiosBatteryUnavailable(void);
+
+void
+hakios_battery_quiesce(void)
+{
+#ifdef HAKIOS_BQ27441
+	extern void hakios_bq27441_quiesce(void);
+	hakios_bq27441_quiesce();
+#endif
+}
+
+void
+hakios_battery_report_gauge(const struct hakios_battery_state *b)
+{
+	battery_report(b, false);
+}
+
+void
+hakios_battery_gauge_unavailable(void)
+{
+	battery_valid = 0;
+	battery_soc_percent = battery_voltage_mv = -1;
+	battery_temperature_c = -273;
+	battery_current_ma = battery_charging = 0;
+	battery_charger_present = -1;
+	battery_failures++;
+	HakiosBatteryUnavailable();
 }
 
 static void
@@ -183,6 +235,17 @@ hakios_battery_init(void)
 	thread_t thread;
 
 	if (!PE_parse_boot_argn("battery", &enabled, sizeof(enabled)) || !enabled) return;
+	/* battery_bq=1: a device-local BQ274xx backend, not Qualcomm's firmware cache. */
+	uint32_t gauge = 0;
+	if (PE_parse_boot_argn("battery_bq", &gauge, sizeof(gauge)) && gauge == 1) {
+#ifdef HAKIOS_BQ27441
+		extern void hakios_bq27441_init(void);
+		hakios_bq27441_init();
+#else
+		printf("battery: battery_bq=1 requested, but the BQ27441 driver was not built\n");
+#endif
+		return;
+	}
 	if (!PE_parse_boot_argn("battery_shared_pa", &shared_pa, sizeof(shared_pa)) || shared_pa == 0) {
 		printf("battery: xnuloader did not provide battery_shared_pa\n");
 		return;
