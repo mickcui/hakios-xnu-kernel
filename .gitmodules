@@ -1,0 +1,4 @@
+[submodule "devices/fajita"]
+	path = devices/fajita
+	url = https://github.com/mickcui/hakios-device-fajita.git
+	branch = main
