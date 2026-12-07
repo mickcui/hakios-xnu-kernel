@@ -966,12 +966,13 @@ begin_end_io_operation(__unused AudioServerPlugInDriverRef driver, __unused Audi
 /*
  * What Darwin plays on the actuator -- the haptics: the system's feedbacks and the ringer's vibration,
  * CoreHaptics' patterns, UIKit's feedbacks, as waveforms of one channel -- goes to the kernel's motor
- * driver (/dev/hakios-haptic, drivers/haptic/hakios.haptic.c, haptic=5), which plays Android's own
- * waveforms on the phone's motor by it. (Darwin plays on this device at all only because the device
+ * driver (/dev/hakios-haptic, drivers/haptic/hakios.haptic.c, haptic=5), which reduces them to
+ * bounded effects on the selected motor backend. (Darwin plays on this device at all only because the device
  * tree says the phone's haptics are "closed-loop": see mkidentity.py.) Said the first times, with
  * how loud.
  */
-static int haptic = -1;          /* the motor driver; -2: not there (the kernel runs without haptic=5) */
+static int haptic = -1;
+static UInt64 haptic_retry_at;
 static unsigned haptic_said;
 
 static void
@@ -984,12 +985,19 @@ actuator_write(const int16_t *samples, UInt32 frames)
 
 		peak = v > peak ? v : peak;
 	}
-	if (haptic == -1) {
+	UInt64 now = mach_absolute_time();
+	if (haptic < 0 && peak > 0 && now >= haptic_retry_at) {
 		haptic = open("/dev/hakios-haptic", O_WRONLY | O_NONBLOCK);
-		haptic = haptic >= 0 ? haptic : -2;
+		haptic_retry_at = now + (UInt64)(ticks_per_frame * HAKIOS_AUDIO_RATE);
 	}
 	if (haptic >= 0) {
-		(void)write(haptic, samples, (size_t)frames * 2);
+		size_t bytes = (size_t)frames * sizeof(*samples);
+		ssize_t wrote = write(haptic, samples, bytes);
+		if (wrote != (ssize_t)bytes && !(wrote < 0 && (errno == EAGAIN || errno == EINTR))) {
+			close(haptic);
+			haptic = -1;
+			haptic_retry_at = now + (UInt64)(ticks_per_frame * HAKIOS_AUDIO_RATE);
+		}
 	}
 	if (peak > 0 && haptic_said < 12) {
 		haptic_said++;

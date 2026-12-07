@@ -26,6 +26,10 @@
 #include <pexpert/arm64/board_config.h>
 #include <vm/vm_page.h>
 #include <vm/vm_compressor.h>
+#include "../../bsd/sys/hakios.display_trace.h"
+extern void hakios_display_trace_quiesce(void);
+extern void hakios_display_flip_quiesce(void);
+extern void hakios_display_dcs_quiesce(void);
 
 /*
  * The console log handed back to the loader. A long session writes more than fits, and both
@@ -44,6 +48,11 @@ extern void gic_v3_irq_cpu_shutdown(void);
 
 void loader_log_putc(char c);
 void loader_return(void);
+void loader_stop_native_media(void);
+extern int hakios_audio_adsp_stop(void);
+extern uint32_t hakios_audio_adsp_panic(void);
+extern int hakios_camera_imx371_stop(void);
+extern uint32_t hakios_camera_imx371_panic(void);
 extern void hakios_adreno_quiesce(void);
 extern void hakios_adreno_stop(void);
 extern void hakios_adreno_minute(void);
@@ -56,6 +65,9 @@ extern void hakios_mpss_quiesce(void);
 extern void hakios_ddr_quiesce(void);
 extern void hakios_haptic_quiesce(void);
 extern void hakios_torch_quiesce(void);
+extern void hakios_slider_stop(void);
+extern void hakios_slider_quiesce(void);
+extern uint32_t hakios_slider_restore_after_stop(void);
 extern void hakios_camera_quiesce(void);
 extern void hakios_mic_quiesce(void);
 extern void hakios_ufs_quiesce(void);
@@ -201,6 +213,8 @@ struct loader_live {
 	volatile uint64_t stop;         /* the loader's to write: the host has asked for the run to end */
 	uint64_t magic2;                /* "XNULIVE2": what follows is there (a loader may meet an older kernel) */
 	const uint64_t *sound;          /* loader_sound: the same for a recording of the sound */
+	uint64_t magic3;                /* additive: old loaders ignore these fields */
+	const uint64_t *display_trace;  /* { PA, allocated bytes, VA }, independent of video */
 };
 
 /*
@@ -210,12 +224,14 @@ struct loader_live {
 uint64_t loader_recording[3];
 /* ... and of the sound (/dev/hakios-audio makes one with boot-arg rec_sound). */
 uint64_t loader_sound[3];
+uint64_t loader_display_trace[3];
 
 struct loader_live loader_live = {
 	.magic = 0x214556494c554e58ULL, .log = loader_log, .log_len = &loader_log_len, .log_ring_at = &loader_log_ring_at,
 	.log_wrapped = &loader_log_wrapped, .log_head = LOADER_LOG_HEAD, .log_ring = LOADER_LOG_RING,
 	.recording = loader_recording,
 	.magic2 = 0x324556494c554e58ULL, .sound = loader_sound,
+	.magic3 = HKDT_LIVE_MAGIC, .display_trace = loader_display_trace,
 };
 
 /* Valid from the first instruction of C code: does not depend on gVirtBase/gPhysBase being set up. */
@@ -248,6 +264,9 @@ loader_jump(uint64_t reason, uint64_t code)
 		return;
 	}
 	loader_return_entered = true;
+	hakios_display_trace_quiesce(); /* atomic, no locks; safe even if another core stopped mid-record */
+	hakios_display_flip_quiesce();  /* restore DPU SRC0_ADDR to boot framebuffer before returning to loader */
+	hakios_display_dcs_quiesce();   /* restore OLED brightness before returning to loader */
 #if defined(GENERIC_GIC_V3_IRQ)
 	gic_v3_irq_quiesce();
 	/*
@@ -285,6 +304,15 @@ loader_jump(uint64_t reason, uint64_t code)
 	}
 	__asm__ volatile ("dc cvac, %0" : : "r" ((uintptr_t)loader_sound));
 	__asm__ volatile ("dc cvac, %0" : : "r" ((uintptr_t)loader_sound + 16));
+	/* Flush only the diagnostic RAM transport, NOT framebuffer/GPU rendering memory. */
+	if (loader_display_trace[2] != 0 && loader_display_trace[1] <= HKDT_MAX_BYTES) {
+		for (uintptr_t p = loader_display_trace[2] & ~63UL;
+		    p < loader_display_trace[2] + loader_display_trace[1]; p += 64) {
+			__asm__ volatile ("dc cvac, %0" : : "r" (p));
+		}
+	}
+	__asm__ volatile ("dc cvac, %0" : : "r" ((uintptr_t)loader_display_trace));
+	__asm__ volatile ("dc cvac, %0" : : "r" ((uintptr_t)loader_display_trace + 16));
 	__asm__ volatile ("dsb sy");
 
 	register uint64_t r_ttbr0 __asm__("x0") = static_kvtophys(loader_l1);
@@ -361,9 +389,64 @@ loader_log_append_msgbuf(void)
 	}
 }
 
+/* Only sleepable return paths call this, while the owning workers can run.
+ * The final return gate independently checks resources after parking CPUs.
+ */
+void
+loader_stop_native_media(void)
+{
+	hakios_slider_stop();
+	int audio = hakios_audio_adsp_stop();
+	int camera = hakios_camera_imx371_stop();
+	if (audio || camera) {
+		char line[160];
+		snprintf(line, sizeof(line), "native-media: stop unconfirmed audio=%d camera=%d; states=%#x/%#x; final resource gate required\n",
+		    audio, camera, hakios_audio_adsp_panic(), hakios_camera_imx371_panic());
+		loader_log_puts(line);
+	}
+}
+
+static bool
+loader_native_media_unsafe(uint32_t audio, uint32_t camera)
+{
+	/* ADSP bit0 is the kernel AO baseline; camera bits0/1 are retained baseline
+	 * and a validated frame detached from DMA. No other resource may survive.
+	 */
+	return (audio & ~1u) != 0 || (camera & ~3u) != 0;
+}
+
+static void __attribute__((noreturn))
+loader_native_media_quarantine(uint32_t audio, uint32_t camera, uint32_t slider)
+{
+	char line[192];
+	/* A parked kernel is still read through the loader's live-ring ABI. Do not
+	 * linearize it or append beyond the live 256KiB+1MiB window before a jump.
+	 */
+	snprintf(line, sizeof(line), "\nMEDIA QUIESCENCE UNCONFIRMED: audio=%#x camera=%#x slider=%#x; RAM retained, no loader return; physical cold power-off required\n", audio, camera, slider);
+	loader_log_line(line);
+	size_t cache_line = (size_t)4 << ((__builtin_arm_rsr64("CTR_EL0") >> 16) & 15);
+	for (uintptr_t p = (uintptr_t)loader_log & ~(cache_line - 1);
+	    p < (uintptr_t)loader_log + sizeof(loader_log); p += cache_line) {
+		__asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
+	}
+	__asm__ volatile("dc cvac, %0" :: "r"((uintptr_t)&loader_log_len) : "memory");
+	__asm__ volatile("dc cvac, %0" :: "r"((uintptr_t)&loader_log_ring_at) : "memory");
+	__asm__ volatile("dc cvac, %0" :: "r"((uintptr_t)&loader_log_wrapped) : "memory");
+#if defined(GENERIC_GIC_V3_IRQ)
+	gic_v3_irq_cpu_shutdown();
+#endif
+	(void)ml_set_interrupts_enabled(FALSE);
+	__asm__ volatile("dsb sy" ::: "memory");
+	for (;;) { __asm__ volatile("wfi"); }
+}
+
 void
 loader_return(void)
 {
+	/* These hooks only cancel and sample flags: this path also runs on panic. */
+	(void)hakios_audio_adsp_panic();
+	(void)hakios_camera_imx371_panic();
+	hakios_slider_quiesce();
 #if defined(GENERIC_PSCI_SMP)
 	/*
 	 * With more than one processor: the others switch themselves off first, and the rest of
@@ -383,6 +466,12 @@ loader_return(void)
 	hakios_torch_quiesce();        /* the flashlight off, if it was lit */
 	hakios_camera_quiesce();       /* the camera powered down, if it was powered up */
 	hakios_mic_quiesce();          /* (what the microphones' path did, said again: it happens in the log's middle) */
+	uint32_t slider_pending = hakios_slider_restore_after_stop();
+	uint32_t native_audio = hakios_audio_adsp_panic();
+	uint32_t native_camera = hakios_camera_imx371_panic();
+	if (slider_pending || loader_native_media_unsafe(native_audio, native_camera)) {
+		loader_native_media_quarantine(native_audio, native_camera, slider_pending);
+	}
 	/*
 	 * A panic's text is first collected in the panic buffer and only later
 	 * flushed to the console; if the console itself is what failed, that
@@ -441,6 +530,7 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 	}
 	PE_parse_boot_argn("return_panic", &as_panic, sizeof(as_panic));
 	if (!as_panic) {
+		loader_stop_native_media();
 		hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */
 		hakios_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
 		hakios_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
@@ -488,6 +578,7 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 		for (const char *c = banner; *c; c++) {
 			loader_log_putc(*c);
 		}
+		loader_stop_native_media();
 		hakios_var_save_on_return();
 		hakios_adreno_stop();
 		hakios_wifi_stop();

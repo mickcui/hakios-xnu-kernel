@@ -57,7 +57,7 @@ def drivers_page(hc, hd):
         if key not in subs:
             subs.append(key)
     for origin, sub in subs:
-        title = sub if not origin else "%s (%s)" % (sub, os.path.relpath(origin, ROOT))
+        title = sub if not origin else "%s (%s)" % (sub, os.path.relpath(origin, ROOT).replace(os.sep, "/"))
         out += ["", "## %s" % title, ""]
         out += ["| Driver | Files | Requires | Boot arguments | %s|" % "".join("%s | " % n for n in configs),
                 "|---|---|---|---|" + "---|" * len(configs)]

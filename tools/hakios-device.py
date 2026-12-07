@@ -34,7 +34,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 STATES = ("works", "partial", "missing")
-AREAS = ("display", "touch", "buttons", "cpu", "gpu", "storage", "audio", "battery", "haptic", "camera", "torch", "wifi",
+AREAS = ("display", "touch", "buttons", "slider", "cpu", "gpu", "storage", "audio", "battery", "haptic", "camera", "torch", "wifi",
          "bluetooth", "cellular", "network", "thermal", "usb", "sensors")
 DEVICE_KEYS = {"title", "vendor", "soc", "defconfig", "firmware", "maintainer", "status", "repository", "revision", "path"}
 SOC_KEYS = {"title", "vendor", "cores", "gpu", "maintainer", "repository", "revision", "path"}

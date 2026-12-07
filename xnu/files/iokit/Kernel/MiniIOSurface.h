@@ -13,6 +13,8 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 
 #include "MiniDrivers.h"
+#include "../../bsd/sys/hakios.display_trace.h" /* private kernel/loader ABI, not an installed SDK header */
+#include "../../bsd/sys/hakios.surface_lease.h"
 
 #define MINISURF_MAX_PLANES     4
 #define MINISURF_RESULT_MAX     0xa68           /* what IOSurface.framework reserves for a result */
@@ -118,6 +120,12 @@ public:
 	mach_vm_address_t               clientAddress;  /* ... and where it is there */
 	uint8_t *                       kpixels;        /* where the pixel memory starts in the kernel, either way */
 	uint32_t                        drawn;          /* the GPU's last submission that names the pixels (0: none; hakios.gpu.cpp) */
+	uint64_t                        diagObjectID;   /* immutable allocation serial: sid is reusable */
+	uint64_t                        diagRefGeneration, diagWriteGeneration; /* GPU lock; observed/declared references, NOT pixel versions */
+	uint32_t                        diagRefFence, diagWriteFence; /* deduplicate multiple BO aliases within one submission */
+	uint32_t                        diagTraceFence, diagSubmitFlags;
+	bool                            diagWatched;    /* GPU lock; display has observed this object */
+	uint32_t                        sourceLeaseManaged; /* atomic: GPU-backed source, writable CPU protocol unsupported */
 	struct minisurf_result          info;           /* addresses not filled in */
 	struct minisurf_plane           planes[MINISURF_MAX_PLANES];
 	OSDictionary *                  values;
@@ -164,7 +172,37 @@ void            MiniIOSurfaceCost(uint32_t * made, uint64_t * making, uint32_t *
 /* Clear the memory that is kept of surfaces that are gone, for the next ones: when the caller has a moment. */
 void            MiniIOSurfaceClearKept(void);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (hakios.gpu.cpp). */
-bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
+bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds, uint32_t swap = 0, uint32_t layer = 0);
+/* Diagnostic observation only: no wait/reap/recovery. A recovery can advance completed artificially;
+ * faults must accompany it. ready=false is unknown, not a successful completion. */
+struct minisurf_gpu_snapshot {
+	uint32_t drawn, submitted, completed, faults;
+	bool ready;
+};
+void MiniIOSurfaceGPUSnapshot(MiniIOSurface * surface, struct minisurf_gpu_snapshot * out);
+struct minisurf_lease {
+	MiniIOSurface *surface;
+	IOBufferMemoryDescriptor *memory;
+	void *backing;
+	struct hksl_ticket ticket;
+	uint64_t object_id, serial;
+	uint8_t *pixels;
+	uint32_t swap, layer, seed, offset, bytes;
+	bool completed;
+};
+bool MiniSurfaceLeaseEnabled(void);
+bool MiniIOSurfaceLeaseArm(MiniIOSurface *s);
+bool MiniSurfaceLeaseAcquire(MiniIOSurface *s, uint32_t swap, uint32_t layer, struct minisurf_lease *lease);
+bool MiniSurfaceLeaseWait(struct minisurf_lease *lease, uint32_t milliseconds);
+bool MiniSurfaceLeaseValidate(struct minisurf_lease *lease);
+void MiniSurfaceLeaseRelease(struct minisurf_lease *lease);
+void MiniSurfaceLeaseReport(void);
+/* RAM-only diagnostic transport. Append does not wait, allocate, print, or take GPU/surface locks. */
+bool MiniDisplayTraceEnabled(void);
+bool MiniDisplayTraceActive(void);
+void MiniDisplayTraceAppend(struct hkdt_record * record);
+/* Fill a caller's context record with the GPU/surface snapshot, then append it; no fence wait. */
+void MiniIOSurfaceTrace(MiniIOSurface * surface, struct hkdt_record * record, const struct minisurf_lease *lease = NULL);
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
 void            MiniIOSurfaceDrop(MiniIOSurface * surface);
 /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */

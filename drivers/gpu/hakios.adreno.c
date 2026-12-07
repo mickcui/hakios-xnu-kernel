@@ -92,6 +92,7 @@
  * vendor kernel agrees on every offset used here, and is the only source for the frequency counter.
  */
 #include <kern/clock.h>
+#include <kern/sched_prim.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
@@ -3215,9 +3216,12 @@ void mi8_gpu_unmap(uint64_t address, uint64_t size);
 void mi8_gpu_to_memory(void *start, uint64_t size);
 bool mi8_gpu_done(uint32_t fence);
 uint32_t mi8_gpu_last(void);
+static uint32_t mi8_gpu_completed(void);
 void mi8_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
 uint32_t mi8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
 void mi8_gpu_report(const char *why);
+bool mi8_gpu_recover(void);
+uint32_t mi8_gpu_faults(void);
 
 /*
  * A run that ends in order -- its time is up, the host asks for the end, five fingers on the
@@ -3449,6 +3453,29 @@ hakios_gpu_last(void)
 	return gpu_fence;
 }
 
+/* Diagnostic only, caller holds the GPU clients' lock. Cache maintenance on the fence's
+ * RAM word, not MMIO, and no wait/retirement/recovery. The A630 recovery path may advance
+ * that word without executing work, so always return its fault count alongside it. */
+bool
+hakios_gpu_snapshot(uint32_t *submitted, uint32_t *completed, uint32_t *faults)
+{
+	*submitted = *completed = *faults = 0;
+	if (mi8_gpu_kept()) {
+		*submitted = mi8_gpu_last();
+		*completed = mi8_gpu_completed();
+		*faults = mi8_gpu_faults();
+		return true;
+	}
+	if (!gpu_kept) {
+		return false;
+	}
+	volatile uint32_t *word = (volatile uint32_t *)(core_scratch.memory + GPU_FENCE_AT);
+	to_memory((vm_offset_t)word, 4);
+	*submitted = gpu_fence;
+	*completed = *word;
+	return true;
+}
+
 /* The core is to write down what time it is: at one end of submission `fence`. */
 static void
 ring_time(uint32_t fence, uint32_t end)
@@ -3564,6 +3591,14 @@ hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t cou
 	ring(gpu_fence);
 	ring_send();
 	return gpu_fence;
+}
+
+/* After a report: the core reset and the run going on, where that is done (the A630's, mi8_gpu_recover, with
+ * gpu_recover=1); false where it is not, and the GPU then stays stopped as before. */
+bool
+hakios_gpu_recover(void)
+{
+	return mi8_gpu_kept() && mi8_gpu_recover();
 }
 
 /* A submission does not come back: what the 3D core and its SMMU context say. */
@@ -4343,7 +4378,7 @@ step_gmu_registers(void)
 
 static vm_offset_t a630_smmu;
 static uint32_t smmu_pages_cb_base;     /* where the context banks start, from the base */
-static uint32_t smmu_page_size = 0x1000, smmu_num_cb, smmu_num_smr;
+static uint32_t smmu_page_size = 0x1000, smmu_num_cb, smmu_num_smr, smmu_id0;
 
 static bool
 step_smmu_global(void)
@@ -4357,6 +4392,7 @@ step_smmu_global(void)
 	a630_smmu = ml_io_map(SMMU_PHYS, SMMU_SIZE);
 	id0 = rd(a630_smmu + SMMU_ID0);
 	id1 = rd(a630_smmu + SMMU_ID1);
+	smmu_id0 = id0;
 	printf("mi8gpu: SMMU sCR0 %#010x sCR1 %#010x sCR2 %#010x sACR %#010x\n", rd(a630_smmu + SMMU_SCR0), rd(a630_smmu + SMMU_SCR1),
 	    rd(a630_smmu + SMMU_SCR2), rd(a630_smmu + SMMU_SACR));
 	printf("mi8gpu: SMMU ID0 %#010x ID1 %#010x ID2 %#010x ID7 %#010x (architecture %u.%u)\n", id0, id1, rd(a630_smmu + SMMU_ID2),
@@ -4827,6 +4863,19 @@ gmu_smmu_free(void)
 }
 
 static void
+a630_smmu_restore_s2cr(uint32_t entry, uint32_t old_s2cr)
+{
+	wr(a630_smmu + SMMU_S2CR(entry), old_s2cr);
+	/* SDM845 arm-smmu-qcom.c: firmware ignores direct FAULT (0x200ff) writes on an
+	 * inactive SMR and translates BYPASS+0xff (0x100ff) into 0x200ff. Only permit
+	 * this encoding while SMR is verified invalid. */
+	if (old_s2cr == 0x200ffu && rd(a630_smmu + SMMU_SMR(entry)) == 0 &&
+	    rd(a630_smmu + SMMU_S2CR(entry)) != old_s2cr) {
+		wr(a630_smmu + SMMU_S2CR(entry), 0x100ffu);
+	}
+}
+
+static void
 gmu_smmu_restore(void)
 {
 	vm_offset_t cb;
@@ -4836,7 +4885,6 @@ gmu_smmu_restore(void)
 	}
 	cb = smmu_cb(GMU_CTX);
 	wr(a630_smmu + SMMU_SMR(GMU_SMR_ENTRY), 0);
-	wr(a630_smmu + SMMU_S2CR(GMU_SMR_ENTRY), smmu_old.s2cr);
 	wr(cb + CB_SCTLR, 0);
 	__asm__ volatile ("dsb sy");
 	wr(cb + CB_TLBIASID, GMU_CTX);
@@ -4849,6 +4897,10 @@ gmu_smmu_restore(void)
 		printf("mi8gpu: SMMU RESTORE FAILED to stop translation; retaining memory\n");
 		return;
 	}
+	a630_smmu_restore_s2cr(GMU_SMR_ENTRY, smmu_old.s2cr);
+	wr(a630_smmu + SMMU_CBA2R(GMU_CTX), smmu_old.cba2r);
+	wr(a630_smmu + SMMU_CBAR(GMU_CTX), smmu_old.cbar);
+	printf("mi8gpu: put back CBAR: wrote %#010x, read %#010x\n", smmu_old.cbar, rd(a630_smmu + SMMU_CBAR(GMU_CTX)));
 	wr(cb + CB_TCR, smmu_old.tcr);
 	wr(cb + CB_TCR2, smmu_old.tcr2);
 	wr(cb + CB_TTBR0_LO, smmu_old.ttbr0_lo);
@@ -4858,9 +4910,6 @@ gmu_smmu_restore(void)
 	wr(cb + CB_MAIR0, smmu_old.mair0);
 	wr(cb + CB_MAIR1, smmu_old.mair1);
 	wr(cb + CB_FSR, FSR_ALL);
-	wr(a630_smmu + SMMU_CBAR(GMU_CTX), smmu_old.cbar);
-	printf("mi8gpu: put back CBAR: wrote %#010x, read %#010x\n", smmu_old.cbar, rd(a630_smmu + SMMU_CBAR(GMU_CTX)));
-	wr(a630_smmu + SMMU_CBA2R(GMU_CTX), smmu_old.cba2r);
 	wr(a630_smmu + SMMU_SMR(GMU_SMR_ENTRY), smmu_old.smr);
 	wr(cb + CB_SCTLR, smmu_old.sctlr);
 	printf("mi8gpu: put back S2CR: wrote %#010x, read %#010x\n", smmu_old.s2cr, rd(a630_smmu + SMMU_S2CR(GMU_SMR_ENTRY)));
@@ -4883,6 +4932,17 @@ gmu_smmu_restore(void)
 	for (uint32_t i = 0; i < sizeof(restored) / sizeof(restored[0]); i++) {
 		uint32_t back = rd(restored[i].address);
 		if (back != restored[i].expected) {
+			/* Stage-1-only Adreno SMMU (ID0.S2TS==0) may retain CBAR=0x1f300
+			 * when writing Stage-2 TYPE=0; accept ONLY when translation is off
+			 * and SMR/S2CR are verified inactive/FAULT. */
+			if (restored[i].address == a630_smmu + SMMU_CBAR(GMU_CTX) &&
+			    restored[i].expected == 0 && back == 0x1f300u &&
+			    !(smmu_id0 & (1u << 29)) && rd(cb + CB_SCTLR) == 0 &&
+			    rd(a630_smmu + SMMU_SMR(GMU_SMR_ENTRY)) == 0 &&
+			    rd(a630_smmu + SMMU_S2CR(GMU_SMR_ENTRY)) == 0x200ffu) {
+				printf("mi8gpu: CBAR %#x retained on S1-only SMMU (SCTLR=0, SMR=0, S2CR=0x200ff)\n", back);
+				continue;
+			}
 			printf("mi8gpu: SMMU restore mismatch offset %#lx expected %#x read %#x\n",
 			    restored[i].address - a630_smmu, restored[i].expected, back);
 			same = false;
@@ -5019,7 +5079,6 @@ g3d_smmu_restore(void)
 	}
 	g3d_ready = false;
 	wr(a630_smmu + SMMU_SMR(G3D_SMR_ENTRY), 0);
-	wr(a630_smmu + SMMU_S2CR(G3D_SMR_ENTRY), g3d_old.s2cr);
 	wr(cb + CB_SCTLR, 0);
 	__asm__ volatile ("dsb sy");
 	wr(cb + CB_TLBIASID, G3D_CTX);
@@ -5032,6 +5091,9 @@ g3d_smmu_restore(void)
 		printf("mi8gpu: 3D core SMMU RESTORE FAILED to stop translation; retaining memory\n");
 		return;
 	}
+	a630_smmu_restore_s2cr(G3D_SMR_ENTRY, g3d_old.s2cr);
+	wr(a630_smmu + SMMU_CBA2R(G3D_CTX), g3d_old.cba2r);
+	wr(a630_smmu + SMMU_CBAR(G3D_CTX), g3d_old.cbar);
 	wr(cb + CB_TCR, g3d_old.tcr);
 	wr(cb + CB_TCR2, g3d_old.tcr2);
 	wr(cb + CB_TTBR0_LO, g3d_old.ttbr0_lo);
@@ -5041,8 +5103,6 @@ g3d_smmu_restore(void)
 	wr(cb + CB_MAIR0, g3d_old.mair0);
 	wr(cb + CB_MAIR1, g3d_old.mair1);
 	wr(cb + CB_FSR, FSR_ALL);
-	wr(a630_smmu + SMMU_CBAR(G3D_CTX), g3d_old.cbar);
-	wr(a630_smmu + SMMU_CBA2R(G3D_CTX), g3d_old.cba2r);
 	printf("mi8gpu: 3D core SMMU put back: SMR %#010x (was %#010x) S2CR %#010x (was %#010x) CBAR %#010x (was %#010x) SCTLR %#010x\n",
 	    rd(a630_smmu + SMMU_SMR(G3D_SMR_ENTRY)), g3d_old.smr, rd(a630_smmu + SMMU_S2CR(G3D_SMR_ENTRY)), g3d_old.s2cr,
 	    rd(a630_smmu + SMMU_CBAR(G3D_CTX)), g3d_old.cbar, rd(cb + CB_SCTLR));
@@ -6025,6 +6085,19 @@ gmu_oob_clear(uint32_t bit)
 #define GMU_DCVS_RETURN_W       0x23ffu
 
 static bool
+gmu_set_freq_quiet(uint32_t index)
+{
+	bool ok;
+
+	wr(gmu_base + GMU_WORD(GMU_DCVS_ACK_OPTION_W), 0);
+	wr(gmu_base + GMU_WORD(GMU_DCVS_PERF_SETTING_W), (3u << 28) | index);
+	wr(gmu_base + GMU_WORD(GMU_DCVS_BW_SETTING_W), 0xff);
+	ok = gmu_oob_set(23, 31);
+	gmu_oob_clear(31);
+	return ok && rd(gmu_base + GMU_WORD(GMU_DCVS_RETURN_W)) == 0;
+}
+
+static bool
 gmu_set_freq(uint32_t index)
 {
 	bool ok;
@@ -6938,7 +7011,10 @@ static struct { uint64_t start, size; } keep_free[1024];
 static unsigned keep_free_count, keep_free_most;
 static uint64_t keep_used, keep_lost;
 static uint32_t keep_live, keep_refused, keep_fence, keep_ring_at, keep_ring_sent;
-static struct { uint64_t phys; vm_offset_t virt; } keep_tables[512];
+static uint32_t keep_faults;    /* the core's resets after a hang in this run (mi8_gpu_recover) */
+static bool keep_dead;          /* a recovery that did not bring the core back: no submission is taken again */
+/* 2.75 GiB KEEP_VA_SIZE needs up to 1408 L3 + 3 L2 = 1411 page tables; 1536 prevents premature slot exhaustion. */
+static struct { uint64_t phys; vm_offset_t virt; } keep_tables[1536];
 static uint32_t keep_tables_n;
 static vm_offset_t keep_pool;
 static uint32_t keep_pool_used = 4;     /* of the 4 tables one page holds */
@@ -7072,10 +7148,12 @@ mi8_gpu_parameter(uint32_t which, uint64_t *value)
 	switch (which) {
 	case 0x01:      /* GPU_ID */
 	case 0x08:      /* PP_PGTABLE */
-	case 0x09:      /* FAULTS */
 	case 0x0a:      /* SUSPENDS */
 	case 0x11:      /* RAYTRACING */
 		*value = 0;
+		return true;
+	case 0x09:      /* FAULTS: the resets of the core after a hang in this run (gpu_recover=1, mi8_gpu_recover) */
+		*value = mi8_gpu_faults();
 		return true;
 	case 0x06:      /* GMEM_BASE: 1 MiB on A630 (UCHE GMEM range min is 0x100000) */
 		*value = 0x100000ull;
@@ -7232,6 +7310,15 @@ mi8_gpu_done(uint32_t fence)
 	return (int32_t)(*word - fence) >= 0;
 }
 
+static uint32_t
+mi8_gpu_completed(void)
+{
+	volatile uint32_t *word = (volatile uint32_t *)(g3d_regions[2].memory + KEEP_FENCE_AT);
+
+	to_memory((vm_offset_t)word, 4);
+	return *word;
+}
+
 uint32_t
 mi8_gpu_last(void)
 {
@@ -7269,6 +7356,68 @@ keep_peek(uint64_t va)
 	return ml_phys_read_word((e & PTE_ADDRESS) + (va & 0xfff));
 }
 
+/* Opt-in A630 completion interrupt (pixel3-ios 0151, boot-arg gpu_irq=1, off by default). */
+extern kern_return_t gic_v3_spi_attach_bounded(uint32_t, bool, void (*)(void *, uint32_t), void *, uint32_t);
+extern kern_return_t gic_v3_spi_detach_bounded(uint32_t, void *, uint32_t);
+#define A630_GPU_IRQ_INTID           (32u + 300u)
+#define A630_RBBM_INT_CLEAR_CMD      GPU_WORD(0x0037)
+#define A630_RBBM_INT_0_MASK         GPU_WORD(0x0038)
+#define A630_RBBM_INT_CACHE_FLUSH_TS (1u << 20)
+#define A630_CP_EVENT_IRQ            (1u << 31)
+static volatile uint32_t gpu_irq_active;
+static volatile uint32_t gpu_irq_count;
+static uint64_t gpu_irq_win_t0;
+static uint32_t gpu_irq_win_cnt;
+static int gpu_irq_chan;
+
+static void
+a630_gpu_irq_isr(void *ctx __unused, uint32_t intid __unused)
+{
+	if (gpu3d == 0) {
+		return;
+	}
+	uint32_t st = rd(gpu3d + RBBM_INT_0_STATUS);
+	wr(gpu3d + A630_RBBM_INT_CLEAR_CMD, st);
+	__atomic_fetch_add(&gpu_irq_count, 1u, __ATOMIC_RELEASE);
+	uint64_t now = mach_absolute_time();
+	uint64_t ns = 0;
+	if (gpu_irq_win_t0 == 0) {
+		gpu_irq_win_t0 = now;
+		gpu_irq_win_cnt = 1;
+	} else {
+		absolutetime_to_nanoseconds(now - gpu_irq_win_t0, &ns);
+		if (ns >= NSEC_PER_SEC) {
+			gpu_irq_win_t0 = now;
+			gpu_irq_win_cnt = 1;
+		} else if (++gpu_irq_win_cnt > 20000u) {
+			/* Storm guard: mask RBBM_INT_0 and fall back to polling. */
+			wr(gpu3d + A630_RBBM_INT_0_MASK, 0);
+			__atomic_store_n(&gpu_irq_active, 0, __ATOMIC_RELEASE);
+		}
+	}
+	thread_wakeup(&gpu_irq_chan);
+}
+
+bool mi8_gpu_wait_irq(uint32_t fence);
+bool
+mi8_gpu_wait_irq(uint32_t fence)
+{
+	if (!__atomic_load_n(&gpu_irq_active, __ATOMIC_ACQUIRE)) {
+		return false;
+	}
+	uint32_t seen = __atomic_load_n(&gpu_irq_count, __ATOMIC_ACQUIRE);
+	if (mi8_gpu_done(fence)) {
+		return true;
+	}
+	assert_wait_timeout(&gpu_irq_chan, THREAD_UNINT, 2, NSEC_PER_MSEC);
+	if (mi8_gpu_done(fence) || __atomic_load_n(&gpu_irq_count, __ATOMIC_ACQUIRE) != seen) {
+		clear_wait(current_thread(), THREAD_AWAKENED);
+	} else {
+		thread_block(THREAD_CONTINUE_NULL);
+	}
+	return true;
+}
+
 static uint32_t mi8_gpu_submit_inner(const uint64_t *addresses, const uint32_t *words, uint32_t count);
 
 uint32_t
@@ -7286,6 +7435,10 @@ mi8_gpu_submit_inner(const uint64_t *addresses, const uint32_t *words, uint32_t 
 {
 	uint32_t wanted = 16 + 4 * count, room = 0;
 	uint64_t fence_iova = g3d_regions[2].address + KEEP_FENCE_AT;
+
+	if (keep_dead) {
+		return 0;               /* a recovery failed: the core is not given work again in this run */
+	}
 
 	for (int i = 0; i < 20000; i++) {
 		room = (rd(gpu3d + 4 * 0x0806) + KEEP_RING_WORDS - keep_ring_at - 1) % KEEP_RING_WORDS;
@@ -7311,7 +7464,7 @@ mi8_gpu_submit_inner(const uint64_t *addresses, const uint32_t *words, uint32_t 
 		keep_ring(words[i]);
 	}
 	keep_ring_cmd(CP_EVENT_WRITE_OP, 4);
-	keep_ring(EVENT_CACHE_FLUSH_TS);
+	keep_ring(EVENT_CACHE_FLUSH_TS | (__atomic_load_n(&gpu_irq_active, __ATOMIC_ACQUIRE) ? A630_CP_EVENT_IRQ : 0u));
 	keep_ring((uint32_t)fence_iova);
 	keep_ring((uint32_t)(fence_iova >> 32));
 	keep_ring(keep_fence);
@@ -7383,13 +7536,156 @@ mi8_gpu_report(const char *why)
 	    keep_ring_at, rd(gpu3d + 4 * 0x0210), rd(gpu3d + 4 * 0x0201), rd(smmu_cb(G3D_CTX) + CB_FSR), rd(smmu_cb(G3D_CTX) + CB_FSYNR0));
 }
 
+/*
+ * Boot-arg gpu_recover=1: a submission the 3D core does not finish is given up and the core reset, so that the run goes
+ * on (hakios-metal's probe counts on it: FAULTS, GET_PARAM 9, is how many times). Linux's a6xx_recover() for an A630,
+ * which has a VBIF and no GBIF (a6xx_gpu.h a6xx_has_gbif): the SQE halted (CP_SQE_CNTL 3), the VBIF's outstanding
+ * transactions drained (a6xx_bus_clear_pending_transactions: XIN_HALT_CTRL0 0xf until CTRL1 says the same, then 0), the
+ * core put through RBBM_SW_RESET_CMD (a6xx_gpu_sw_reset: 1, a read, at least 100 us, 0), then hw_init again. What is not
+ * done here, of Linux's: the GMU's power collapse of the GX domain and its restart (the GMU and its votes stay as they are;
+ * a power cycle of GX has not been tried on this phone). hw_init again is gpu_init() -- which leaves the SECVID registers
+ * alone once they have been set, the phone's set-once quirk -- and gpu_cp_start(): the SQE microcode, the ring from the
+ * start, CP_ME_INIT. The core must still be out of secure mode afterwards (the zap is never loaded a second time here):
+ * if it is not, nothing more is submitted. Every submission up to the last is then given up as done (the fence word set
+ * to it), and the ring starts again at the CP's write pointer.
+ */
+uint32_t
+mi8_gpu_faults(void)
+{
+	return keep_faults;
+}
+
 bool
 mi8_gpu_recover(void)
 {
-	return false;
+	uint32_t halt = 0, recover = 0;
+	bool drained = false;
+
+	if (!PE_parse_boot_argn("gpu_recover", &recover, sizeof(recover)) || recover == 0 || !a630_kept || keep_dead) {
+		return false;
+	}
+	printf("mi8gpu: recover: submission %u hung (the core has done %u): halting the SQE, draining the VBIF, resetting the core\n",
+	    keep_fence, *(volatile uint32_t *)(g3d_regions[2].memory + KEEP_FENCE_AT));
+	wr(gpu3d + 4 * 0x0808, 3);                      /* REG_A6XX_CP_SQE_CNTL: halt */
+	__asm__ volatile ("dsb sy" ::: "memory");
+	wr(gpu3d + 4 * 0x3080, 0xf);                    /* REG_A6XX_VBIF_XIN_HALT_CTRL0: VBIF_XIN_HALT_CTRL0_MASK */
+	__asm__ volatile ("dsb sy" ::: "memory");
+	for (uint32_t i = 0; i < 1000; i++) {           /* spin_until: Linux's is 1 s; 100 ms here */
+		halt = rd(gpu3d + 4 * 0x3081);          /* REG_A6XX_VBIF_XIN_HALT_CTRL1 */
+		if ((halt & 0xf) == 0xf) {
+			drained = true;
+			break;
+		}
+		sleep_us(100);
+	}
+	wr(gpu3d + 4 * 0x3080, 0);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	printf("mi8gpu: recover: VBIF %s (XIN_HALT_CTRL1 %#x)\n", drained ? "drained" : "NOT drained in 100 ms", halt);
+	wr(gpu3d + 4 * 0x0043, 1);                      /* REG_A6XX_RBBM_SW_RESET_CMD */
+	(void)rd(gpu3d + 4 * 0x0043);
+	sleep_us(200);                                  /* asserted for at least 100 us */
+	wr(gpu3d + 4 * 0x0043, 0);
+	(void)rd(gpu3d + 4 * 0x0043);
+	sleep_us(10);
+	printf("mi8gpu: recover: after the reset: RBBM_STATUS %#x, SECVID_TRUST_CNTL %#x, CP_SQE_CNTL %#x\n", rd(gpu3d + 4 * 0x0210),
+	    rd(gpu3d + 4 * 0xf400), rd(gpu3d + 4 * 0x0808));
+	/*
+	 * gpu_init() writes the SECVID registers when SECVID_TRUST_CNTL is not 0, and a second write of them resets the phone
+	 * (the set-once quirk, gpu_init's comment). A reset that put the core back into secure mode would need the zap again
+	 * as well, which is not done here: it is not recovered, and nothing is written.
+	 */
+	if (rd(gpu3d + 4 * 0xf400) != 0) {
+		printf("mi8gpu: recover: the reset put the core back into secure mode (SECVID_TRUST_CNTL %#x): not recovered (the SECVID "
+		    "registers are set once only); nothing more is submitted in this run\n", rd(gpu3d + 4 * 0xf400));
+		keep_dead = true;
+		return false;
+	}
+	gpu_init();
+	gpu_cp_start();
+	if (!cp_ok || rd(gpu3d + 4 * 0xf400) != 0) {
+		printf("mi8gpu: recover: the core did NOT come back (CP %s, SECVID_TRUST_CNTL %#x): nothing more is submitted in this run\n",
+		    cp_ok ? "took CP_ME_INIT" : "did not take CP_ME_INIT", rd(gpu3d + 4 * 0xf400));
+		keep_dead = true;
+		return false;
+	}
+	keep_ring_at = keep_ring_sent = cp_wptr & (KEEP_RING_WORDS - 1);
+	*(volatile uint32_t *)(g3d_regions[2].memory + KEEP_FENCE_AT) = keep_fence;
+	to_memory(g3d_regions[2].memory, 0x1000);
+	keep_faults++;
+	printf("mi8gpu: recover: the core is back (reset %u of this run): submissions up to %u are given up as done\n", keep_faults, keep_fence);
+	return true;
 }
 
 
+
+static volatile uint64_t dcvs_input_time;
+static volatile uint32_t dcvs_stop_flag;
+static uint32_t dcvs_cur_idx = 7;
+
+void mi8_gpu_input_boost(void);
+void
+mi8_gpu_input_boost(void)
+{
+	__atomic_store_n(&dcvs_input_time, mach_absolute_time(), __ATOMIC_RELEASE);
+}
+
+void
+hakios_gpu_boost(void)
+{
+	mi8_gpu_input_boost();
+}
+
+static void
+mi8_gpu_dcvs_thread(void *arg __unused, wait_result_t wr __unused)
+{
+	uint32_t prev_subs = keep_submissions, idle_ticks = 0, changes = 0;
+	uint64_t boost_abs = 0, last_sum = mach_absolute_time();
+
+	nanoseconds_to_absolutetime(1000ULL * NSEC_PER_MSEC, &boost_abs);
+	/* Keep 710 MHz during the first 25 s of boot, then scale dynamically. */
+	delay_for_interval(25000, NSEC_PER_MSEC);
+	prev_subs = keep_submissions;
+	last_sum = mach_absolute_time();
+	printf("mi8gpu: DCVS dynamic thread active (gpu_dcvs=1, 257..710 MHz, 25ms poll, 1s 710MHz touch boost)\n");
+	while (a630_kept && !__atomic_load_n(&dcvs_stop_flag, __ATOMIC_ACQUIRE)) {
+		delay_for_interval(25, NSEC_PER_MSEC);
+		if (!a630_kept || __atomic_load_n(&dcvs_stop_flag, __ATOMIC_ACQUIRE) || keep_dead) {
+			break;
+		}
+		uint64_t now = mach_absolute_time();
+		uint32_t subs = keep_submissions;
+		uint32_t delta = subs - prev_subs;
+		prev_subs = subs;
+
+		uint64_t in_t = __atomic_load_n(&dcvs_input_time, __ATOMIC_ACQUIRE);
+		bool boosted = (in_t != 0 && now >= in_t && (now - in_t) < boost_abs);
+		uint32_t want = dcvs_cur_idx;
+		if (delta >= 2 || boosted) {
+			idle_ticks = 0;
+			want = 7u;
+		} else if (delta >= 1) {
+			idle_ticks = 0;
+			want = dcvs_cur_idx < 5u ? 5u : dcvs_cur_idx;
+		} else {
+			if (++idle_ticks >= 40) { /* 1 s low activity -> step down to 257 MHz */
+				want = 1u;
+			}
+		}
+		if (want != dcvs_cur_idx) {
+			if (gmu_set_freq_quiet(want)) {
+				dcvs_cur_idx = want;
+				changes++;
+			}
+		}
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(now - last_sum, &ns);
+		if (ns >= 15ULL * NSEC_PER_SEC) {
+			uint32_t mhz = dcvs_cur_idx < sizeof(gpu_perf) / sizeof(gpu_perf[0]) ? gpu_perf[dcvs_cur_idx].khz / 1000 : 0;
+			printf("mi8gpu: DCVS 15s: now=%u MHz (idx=%u) changes=%u boosted=%u\n", mhz, dcvs_cur_idx, changes, boosted ? 1u : 0u);
+			last_sum = now;
+		}
+	}
+}
 
 static void
 gpu_keep_begin(void)
@@ -7417,8 +7713,88 @@ gpu_keep_begin(void)
 	bzero((void *)(g3d_regions[2].memory + KEEP_FENCE_AT), 4);
 	to_memory(g3d_regions[2].memory, 0x1000);
 	a630_kept = true;
+	__atomic_store_n(&dcvs_stop_flag, 0, __ATOMIC_RELEASE);
+	dcvs_cur_idx = 7;
 	printf("mi8gpu: THE GPU STAYS ON for the system to draw with: addresses %#llx..%#llx are the kernel's to give\n", KEEP_VA_START,
 	    KEEP_VA_START + KEEP_VA_SIZE - 1);
+	{
+		uint32_t irq_en = 0;
+		if (PE_parse_boot_argn("gpu_irq", &irq_en, sizeof(irq_en)) && irq_en != 0 && gpu3d != 0) {
+			wr(gpu3d + A630_RBBM_INT_CLEAR_CMD, 0xffffffffu);
+			kern_return_t kr = gic_v3_spi_attach_bounded(A630_GPU_IRQ_INTID, false, a630_gpu_irq_isr, NULL, 100000);
+			if (kr == KERN_SUCCESS) {
+				__atomic_store_n(&gpu_irq_active, 1, __ATOMIC_RELEASE);
+				printf("mi8gpu: completion IRQ active on GIC SPI 300 (INTID %u, gpu_irq=1)\n", A630_GPU_IRQ_INTID);
+			} else {
+				printf("mi8gpu: gpu_irq=1 attach failed (kr=%d), staying polled\n", (int)kr);
+			}
+		}
+	}
+	{
+		uint32_t dcvs = 0;
+		if (PE_parse_boot_argn("gpu_dcvs", &dcvs, sizeof(dcvs)) && dcvs != 0) {
+			thread_t th;
+			if (kernel_thread_start(mi8_gpu_dcvs_thread, NULL, &th) == KERN_SUCCESS) {
+				thread_deallocate(th);
+			}
+		}
+	}
+	{
+		uint32_t rtest = 0;
+		if (PE_parse_boot_argn("gpu_recover_test", &rtest, sizeof(rtest)) && rtest != 0) {
+			vm_offset_t tpage = 0;
+			uint64_t tva = mi8_gpu_address(PAGE_SIZE);
+			bool mapped = (tva != 0 && kmem_alloc_contig(kernel_map, &tpage, PAGE_SIZE, PAGE_MASK, 0, 0, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) == KERN_SUCCESS);
+			for (uint64_t off = 0; mapped && off < PAGE_SIZE; off += 0x1000) {
+				if (!mi8_gpu_map(tva + off, kvtophys(tpage) + off, false)) {
+					mapped = false;
+				}
+			}
+			if (mapped) {
+				mi8_gpu_mapped();
+				uint32_t *tib = (uint32_t *)tpage;
+				volatile uint32_t *tdata = (volatile uint32_t *)(tpage + 0x800);
+				mi8_gpu_to_memory((void *)tpage, PAGE_SIZE);
+				uint32_t tn = 0;
+				tib[tn++] = pkt7(CP_MEM_WRITE_OPCODE, 4);
+				tib[tn++] = (uint32_t)(tva + 0x800);
+				tib[tn++] = (uint32_t)((tva + 0x800) >> 32);
+				tib[tn++] = 0x11223344u;
+				tib[tn++] = 0x55667788u;
+				mi8_gpu_to_memory(tib, 64);
+				uint32_t f1 = mi8_gpu_submit(&tva, &tn, 1);
+				for (int w = 0; w < 5000 && f1 && !mi8_gpu_done(f1); w++) {
+					sleep_us(20);
+				}
+				mi8_gpu_to_memory((void *)tdata, 8);
+				printf("mi8gpu: recover_test: pre-reset fence=%u done=%u data=%#x/%#x\n",
+				    f1, f1 ? (unsigned)mi8_gpu_done(f1) : 0u, tdata[0], tdata[1]);
+				bool rec = mi8_gpu_recover();
+				printf("mi8gpu: recover_test: mi8_gpu_recover()=%s keep_faults=%u\n", rec ? "PASS" : "FAIL", keep_faults);
+				if (rec) {
+					tn = 0;
+					tib[tn++] = pkt7(CP_MEM_WRITE_OPCODE, 4);
+					tib[tn++] = (uint32_t)(tva + 0x800);
+					tib[tn++] = (uint32_t)((tva + 0x800) >> 32);
+					tib[tn++] = 0x55aa1234u;
+					tib[tn++] = 0xdeadbeefu;
+					mi8_gpu_to_memory(tib, 64);
+					uint32_t f2 = mi8_gpu_submit(&tva, &tn, 1);
+					for (int w = 0; w < 5000 && f2 && !mi8_gpu_done(f2); w++) {
+						sleep_us(20);
+					}
+					mi8_gpu_to_memory((void *)tdata, 8);
+					bool post_ok = f2 != 0 && mi8_gpu_done(f2) && tdata[0] == 0x55aa1234u && tdata[1] == 0xdeadbeefu;
+					printf("mi8gpu: recover_test: post-reset fence=%u done=%u data=%#x/%#x result=%s\n",
+					    f2, f2 ? (unsigned)mi8_gpu_done(f2) : 0u, tdata[0], tdata[1], post_ok ? "PASS" : "FAIL");
+				}
+				mi8_gpu_unmap(tva, PAGE_SIZE);
+				kmem_free(kernel_map, tpage, PAGE_SIZE);
+			} else {
+				printf("mi8gpu: recover_test: buffer allocation failed\n");
+			}
+		}
+	}
 }
 
 /* a6xx_gmu_gfx_rail_on; the OOB is cleared afterwards as a6xx_gpu.c does at the end of hw_init. */
@@ -8074,6 +8450,15 @@ mi8_gpu_stop(void)
 
 	if (!a630_kept) {
 		return;
+	}
+	__atomic_store_n(&dcvs_stop_flag, 1, __ATOMIC_RELEASE);
+	if (__atomic_exchange_n(&gpu_irq_active, 0, __ATOMIC_ACQ_REL) != 0) {
+		if (gpu3d != 0) {
+			wr(gpu3d + A630_RBBM_INT_0_MASK, 0);
+			wr(gpu3d + A630_RBBM_INT_CLEAR_CMD, 0xffffffffu);
+		}
+		(void)gic_v3_spi_detach_bounded(A630_GPU_IRQ_INTID, NULL, 100000);
+		printf("mi8gpu: completion IRQ detached (count=%u)\n", __atomic_load_n(&gpu_irq_count, __ATOMIC_RELAXED));
 	}
 	a630_kept = false;
 	while (!mi8_gpu_done(keep_fence) && waited < 5000) {

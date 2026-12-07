@@ -6,6 +6,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "hakios.ufs_write.h"
 
 /* what the loader's page says about it (struct loader_block's native sections) */
 struct ufshc_loader {
@@ -17,6 +18,7 @@ struct ufshc_loader {
 	volatile uint32_t *list_in;             /* this kernel's: its list is in */
 	uint32_t *switched_in, *switched_out;
 	volatile uint32_t *cnr_at_switch;       /* this kernel's: UTRLCNR when its list went in */
+	struct ufs_write_range write_range;    /* qualified absolute extent; current offers leave it zero */
 };
 
 bool ufshc_probe(const struct ufshc_loader *loader, bool only);
@@ -25,7 +27,11 @@ void ufshc_set_luns(uint32_t mask);
 int ufshc_switch_in(bool prove);
 int ufshc_switch_out(const char *why);
 bool ufshc_list_in(void);
+int ufshc_read_capacity(uint8_t lun, uint64_t *blocks, uint32_t *block_size);
 int ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len);
+int ufshc_arm_write_range(const struct ufs_write_range *range);
+int ufshc_write_blocks(uint8_t lun, uint64_t lba, const uint8_t *data, size_t bytes);
+int ufshc_sync_writes(uint8_t lun);
 void ufshc_report(const char *when);
 void hakios_ufs_quiesce(void);
 

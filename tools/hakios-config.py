@@ -59,6 +59,9 @@ SYMBOLS = [
     ("VAR_STORE", "bool", "var_store", "keep /private/var across reboots, in the partition `darwin`", None, "UFS_WRITE"),
     ("TOUCHSCREEN", "bool", "touchscreen", "the touch screen, and the power and volume buttons", None, None),
     ("GPU", "bool", "gpu", "rendering on Adreno (an image built with GL=1; the GPU's firmware from your phone)", "fw-gpu", None),
+    ("AUDIO_PROBE", "int", "audio_probe", "fajita preflight: 1 reads audio pins, 2 also validates /fw/adsp.mbn; no playback", None, "HAKIOS_AUDIO_SDM845"),
+    ("AUDIO_AFTER", "int", "audio_after", "audio preflight or lifecycle delay, 0..120 seconds (default 20)", None, None),
+    ("AUDIO_ADSP", "int", "audio_adsp", "isolated SDM845 PAS1 lifecycle: 1 loads/resets, 2 boots/watches/stops; no PCM", "fw-audio", "HAKIOS_ADSP_SDM845"),
     ("ADSP", "bool", "adsp", "the audio DSP; the battery level in the UI and charging state come through it", "fw-audio", None),
     ("SOUND", "int", "sound", "the speakers (4 is what the README's phone line uses)", "fw-audio", "ADSP"),
     ("MIC", "int", "mic", "the microphone (4 is what the README's phone line uses)", "fw-audio", "ADSP"),
@@ -93,6 +96,7 @@ GROUP_OF = {
     "UFS": "Storage and APFS", "UFS_WRITE": "Storage and APFS", "VAR_STORE": "Storage and APFS",
     "TOUCHSCREEN": "Touch and buttons", "GPU": "GPU and display",
     "ADSP": "Audio and battery", "SOUND": "Audio and battery", "MIC": "Audio and battery",
+    "AUDIO_PROBE": "Audio and battery", "AUDIO_AFTER": "Audio and battery", "AUDIO_ADSP": "Audio and battery",
     "WIFI": "Wi-Fi", "HAPTIC": "Haptics and torch", "CAM": "Cameras",
     "MODEM": "Cellular", "MODEM_AGAIN": "Cellular", "MODEM_BUFFER": "Cellular",
     "NET_TRACE": "Network", "NET_NAMES": "Network", "VIRTIO_NET": "Network",
@@ -518,6 +522,14 @@ def kernel_ver(root, config_path):
 
 # ---- what a configuration means -------------------------------------------------------------------------------
 
+def firmware_for(name, config):
+    if name == "HAPTIC" and config.get("HAKIOS_HAPTIC_PMI8998") == "y":
+        return None
+    if name == "CAM" and config.get("HAKIOS_CAMERA_SDM845") == "y":
+        return None
+    return BY_NAME[name][4]
+
+
 def check(config):
     """(problems, boot-arguments) of a merged configuration: the problems are strings, empty if it is fine."""
     problems = []
@@ -533,6 +545,7 @@ def check(config):
         _n, _kind, _arg, _help, needs, requires = BY_NAME[name]
         if _kind == "driver":
             continue
+        needs = firmware_for(name, config)
         if needs and firmware == "none":
             problems.append('CONFIG_%s needs the phone\'s own firmware (%s/), and this configuration says CONFIG_FIRMWARE="none": '
                             "it loads nothing from the device" % (name, needs))
@@ -541,6 +554,8 @@ def check(config):
             have = parsed.get(wanted)
             if have is None or (value and str(have) != value):
                 problems.append("CONFIG_%s requires CONFIG_%s%s" % (name, wanted, "=" + value if value else ""))
+    if "AUDIO_AFTER" in parsed and not any(name in parsed for name in ("AUDIO_PROBE", "AUDIO_ADSP")):
+        problems.append("CONFIG_AUDIO_AFTER requires CONFIG_AUDIO_PROBE or CONFIG_AUDIO_ADSP")
     args = boot_args(parsed)
     extra = parsed.get("BOOTARGS", [])
     known = known_args() if extra else None
@@ -708,7 +723,7 @@ def cmd_show(a):
         if name in config and _kind != "driver":
             print("  CONFIG_%-13s = %-14s %s" % (name, config[name], "-> " + given[arg] if arg in given else "(a fact about the build)"))
     print("boot-arguments: %s" % " ".join(args))
-    print("firmware wanted from the phone: %s" % (", ".join(sorted({BY_NAME[n][4] for n in config if BY_NAME[n][4]})) or "none"))
+    print("firmware wanted from the phone: %s" % (", ".join(sorted({firmware_for(n, config) for n in config if firmware_for(n, config)})) or "none"))
     for p in problems:
         print("PROBLEM: " + p)
     return 1 if problems else 0
@@ -716,7 +731,7 @@ def cmd_show(a):
 
 def cmd_needs(a):
     config = load(a.config)
-    needed = sorted({BY_NAME[n][4] for n in config if BY_NAME[n][4]})
+    needed = sorted({firmware_for(n, config) for n in config if firmware_for(n, config)})
     firmware = typed("FIRMWARE", config["FIRMWARE"]) if "FIRMWARE" in config else "device"
     if firmware == "none" and needed:
         print('this configuration says CONFIG_FIRMWARE="none" and still sets options that need firmware: %s' % ", ".join(needed))

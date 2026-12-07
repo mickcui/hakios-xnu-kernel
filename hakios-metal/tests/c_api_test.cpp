@@ -91,6 +91,60 @@ TEST(c_api_free_inside_its_callback) {
     hakios_metal_close(d);
 }
 
+namespace {
+struct SubmissionOrder {
+    std::atomic<int> ready{0}, done{0}, wrong{0};
+    bool freeOnCompletion = false;
+};
+void submissionReady(hakios_metal_cb* cb, void* context) {
+    auto& state = *static_cast<SubmissionOrder*>(context);
+    const auto status = hakios_metal_cb_status(cb);
+    if (status < HAKIOS_METAL_SCHEDULED) state.wrong++;
+    if (state.done.load() != 0) state.wrong++;
+    state.ready++;
+}
+void submissionCompleted(hakios_metal_cb* cb, void* context) {
+    auto& state = *static_cast<SubmissionOrder*>(context);
+    if (state.ready.load() != 1) state.wrong++;
+    // Mirrors a client handler calling -waitUntilCompleted on itself, including
+    // an inline error completion. Must not wait for its own callback to return.
+    hakios_metal_cb_wait(cb);
+    if (state.freeOnCompletion) hakios_metal_cb_free(cb);
+    state.done++;
+}
+}
+
+TEST(c_api_submission_barrier_callbacks) {
+    for (int deferred = 0; deferred != 2; ++deferred) {
+        auto* d = hakios_metal_open_fake();
+        auto* q = hakios_metal_queue_new(d);
+        hakios_metal_queue_set_deferred(q, deferred);
+        for (int failure = 0; failure != 2; ++failure) {
+            SubmissionOrder state;
+            auto* cb = hakios_metal_cb_new(q);
+            if (failure) hakios_metal_cb_fail(cb, "submission barrier refusal");
+            hakios_metal_cb_commit_scheduled(cb, submissionReady, submissionCompleted, &state);
+            CHECK_EQ(state.ready.load(), 1);
+            hakios_metal_cb_wait(cb);
+            CHECK_EQ(state.done.load(), 1);
+            CHECK_EQ(state.wrong.load(), 0);
+            CHECK_EQ(hakios_metal_cb_status(cb), failure ? HAKIOS_METAL_ERROR : HAKIOS_METAL_COMPLETED);
+            hakios_metal_cb_free(cb);
+        }
+        // A synchronous failure completion can drop the last owner of the C
+        // handle. The deferred job must have retired before this happens.
+        SubmissionOrder state;
+        state.freeOnCompletion = true;
+        auto* cb = hakios_metal_cb_new(q);
+        hakios_metal_cb_fail(cb, "synchronous callback releases owner");
+        hakios_metal_cb_commit_scheduled(cb, submissionReady, submissionCompleted, &state);
+        CHECK_EQ(state.done.load(), 1);
+        CHECK_EQ(state.wrong.load(), 0);
+        hakios_metal_queue_free(q);
+        hakios_metal_close(d);
+    }
+}
+
 TEST(c_api_fail_ends_in_error) {
     hakios_metal_device* d = hakios_metal_open_fake();
     hakios_metal_queue* q = hakios_metal_queue_new(d);

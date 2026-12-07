@@ -5,11 +5,11 @@
 
 Every device with a repository, and how far each part of it works. A device of yours: [Port a device](../porting/index.md).
 
-| Device | SoC | display | touch | buttons | cpu | gpu | storage | audio | battery | haptic | camera | torch | wifi | bluetooth | cellular | network | thermal | sensors |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| [OnePlus 6T](fajita.md) | `sdm845` | yes | yes | yes | yes | yes | partly |  | partly |  |  |  |  |  |  |  | yes | partly |
-| [QEMU virt (aarch64)](qemu.md) | `none` | yes | yes | yes |  | no | yes | yes |  |  |  |  |  |  |  | yes |  |  |
-| [POCO X5 Pro 5G](redwood.md) | `sc7280` | yes | yes | yes | yes | yes | yes | yes | partly | yes | yes | partly | yes | no | partly |  | partly |  |
+| Device | SoC | display | touch | buttons | slider | cpu | gpu | storage | audio | battery | haptic | camera | torch | wifi | bluetooth | cellular | network | thermal | sensors |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| [OnePlus 6T](fajita.md) | `sdm845` | yes | yes | yes | partly | yes | yes | partly | partly | partly | partly | partly | yes | partly | no |  |  | partly | partly |
+| [QEMU virt (aarch64)](qemu.md) | `none` | yes | yes | yes |  |  | no | yes | yes |  |  |  |  |  |  |  | yes |  |  |
+| [POCO X5 Pro 5G](redwood.md) | `sc7280` | yes | yes | yes |  | yes | yes | yes | yes | partly | yes | yes | partly | yes | no | partly |  | partly |  |
 
 An empty cell is a part nobody has looked at on that device yet.
 

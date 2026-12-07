@@ -361,8 +361,10 @@ bool FakeGpu::loadState(uint32_t opcode, const uint32_t* p, uint32_t count) {
         return false;
     }
     uint32_t unitBytes = texBlock ? (type == ST6_SHADER ? 16 : 64) : type == ST6_SHADER ? 128 : type == ST6_CONSTANTS ? 16 : type == ST6_UBO ? 8 : 64;
-    if (!texBlock && type == ST6_SHADER && units > kInstrCacheSize) {
-        fault(text("a program preload of %llu units: 128 hangs this GPU, the instruction cache holds %llu", units, kInstrCacheSize));
+    if (!texBlock && type == ST6_SHADER && units > activeChip().instrCacheSize) {
+        // (the A635's limit is 127: 128 hangs it, as Mesa's comment says; the A630's is 64)
+        fault(text("a program preload of %llu units: %llu hangs this GPU, the instruction cache holds %llu", units, activeChip().instrCacheSize + 1,
+                   activeChip().instrCacheSize));
         return false;
     }
     uint64_t from = 0;
@@ -526,6 +528,14 @@ bool FakeGpu::check2d(const uint32_t* d, const char* what, uint32_t i, bool samp
         const uint32_t ccu = reg(REG_A6XX_RB_CCU_CNTL);
         const uint64_t cache = uint64_t(fieldOf(ccu, A6XX_RB_CCU_CNTL_COLOR_OFFSET__MASK, A6XX_RB_CCU_CNTL_COLOR_OFFSET__SHIFT)) << A6XX_RB_CCU_CNTL_COLOR_OFFSET__SCALE |
                                uint64_t(fieldOf(ccu, A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI__MASK, A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI__SHIFT)) << 21;
+        // (the address is GMEM's base, which the kernel answers for GMEM_BASE, plus the bin's offset: one below the base
+        // is not in GMEM at all)
+        const uint64_t gmemBase = activeChip().gmemBase;
+        if (base < gmemBase) {
+            fault(who + text(": a GMEM read at %#llx, below GMEM's base ", base) + text("%#llx", gmemBase));
+            return false;
+        }
+        base -= gmemBase;
         if (pitch != uint64_t(binW) * bpp || base + uint64_t(binW) * binH * bpp > cache ||
             fieldOf(d[2], A6XX_TEX_CONST_2_TYPE__MASK, A6XX_TEX_CONST_2_TYPE__SHIFT) != A6XX_TEX_2D ||
             fieldOf(d[5], A6XX_TEX_CONST_5_DEPTH__MASK, A6XX_TEX_CONST_5_DEPTH__SHIFT) != 1) {
@@ -667,11 +677,19 @@ bool FakeGpu::execCs(const uint32_t* p, uint32_t count, bool indirect) {
         fault("SP_CS_CTRL_REG0 and HLSQ_CS_CNTL_1 disagree about the thread size");
         return false;
     }
-    if (reg(REG_A6XX_HLSQ_CS_CNTL_0) != reg(REG_A6XX_SP_CS_CNTL_0) || reg(REG_A6XX_HLSQ_CS_CNTL_1) != reg(REG_A6XX_SP_CS_CNTL_1)) {
+    // the SP's copies exist where the chip has LPAC (the A635's gen4); without it (the A630) they are not registers at all,
+    // and a stream that writes them is wrong
+    const bool lpac = activeChip().hasLpac;
+    const bool copies = regs_.count(REG_A6XX_SP_CS_CNTL_0) != 0 || regs_.count(REG_A6XX_SP_CS_CNTL_1) != 0 || regs_.count(REG_A6XX_HLSQ_CS_CTRL_REG1) != 0;
+    if (!lpac && copies) {
+        fault(std::string("SP_CS_CNTL_0/1 or HLSQ_CS_CTRL_REG1 written on the ") + activeChip().name + ", which has no LPAC and no such registers");
+        return false;
+    }
+    if (lpac && (reg(REG_A6XX_HLSQ_CS_CNTL_0) != reg(REG_A6XX_SP_CS_CNTL_0) || reg(REG_A6XX_HLSQ_CS_CNTL_1) != reg(REG_A6XX_SP_CS_CNTL_1))) {
         fault("the HLSQ's and the SP's copies of the id registers (CS_CNTL_0, CS_CNTL_1) differ");
         return false;
     }
-    if (reg(REG_A6XX_SP_CS_CTRL_REG1) != reg(REG_A6XX_HLSQ_CS_CTRL_REG1)) {
+    if (lpac && reg(REG_A6XX_SP_CS_CTRL_REG1) != reg(REG_A6XX_HLSQ_CS_CTRL_REG1)) {
         fault("SP_CS_CTRL_REG1 and HLSQ_CS_CTRL_REG1 differ about shared memory and the constant split");
         return false;
     }
@@ -2143,6 +2161,22 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                     return false;
                 }
                 break;
+            case CP_REG_WRITE: {
+                // 3 words: the tracker, the register, the value (fd6_gmem.cc update_render_cntl): a register write the CP
+                // tracks, which only a chip with has_cp_reg_write takes, and only RB_RENDER_CNTL is written so here
+                if (h.count != 3 || fieldOf(p[0], CP_REG_WRITE_0_TRACKER__MASK, CP_REG_WRITE_0_TRACKER__SHIFT) != TRACK_RENDER_CNTL ||
+                    p[1] != REG_A6XX_RB_RENDER_CNTL) {
+                    fault(text("CP_REG_WRITE of %llu words, tracker %llu, register %#llx: TRACK_RENDER_CNTL of RB_RENDER_CNTL in 3", h.count,
+                               fieldOf(p[0], CP_REG_WRITE_0_TRACKER__MASK, CP_REG_WRITE_0_TRACKER__SHIFT), p[1]));
+                    return false;
+                }
+                if (!activeChip().hasCpRegWrite) {
+                    fault(std::string("CP_REG_WRITE on the ") + activeChip().name + ", which writes RB_RENDER_CNTL as a plain register");
+                    return false;
+                }
+                regs_[REG_A6XX_RB_RENDER_CNTL] = p[2];
+                break;
+            }
             case CP_EVENT_WRITE: {
                 // 1 word: the event; 4: and the address and value written when it completes (at once here: the model
                 // is in order, so what a later wait reads is what an earlier event wrote)
@@ -2434,22 +2468,25 @@ int FakeGpu::call(uint32_t request, void* data, size_t size) {
     case kGetParam: {
         if (size != sizeof(MsmParam)) return EINVAL;
         auto* p = static_cast<MsmParam*>(data);
-        // the kernel's table (bsd/dev/hakios.adreno.c, hakios_gpu_parameter), number for number
+        // the kernel's table (drivers/gpu/hakios.adreno.c, hakios_gpu_parameter), number for number; for the A630 the
+        // answers of its own path there (mi8_gpu_parameter: chip id 0x06030001 without a speed bin, 1 MiB of GMEM at
+        // 0x100000, 710 MHz, highest bank bit 15, macrotile mode 0)
+        const bool a630 = &a6xx::activeChip() == &a6xx::kChipA630;
         switch (p->param) {
         case kParamGpuId: p->value = 0; return 0;                   // "none, the chip ID says it"
-        case kParamGmemSize: p->value = kGmemBytes; return 0;
-        case kParamChipId: p->value = kChipId | kSpeedBin << 32; return 0;
-        case kParamMaxFreq: p->value = kMaxFrequencyHz; return 0;
+        case kParamGmemSize: p->value = a630 ? a6xx::kChipA630.gmemBytes : kGmemBytes; return 0;
+        case kParamChipId: p->value = a630 ? kA630ChipId : kChipId | kSpeedBin << 32; return 0;
+        case kParamMaxFreq: p->value = a630 ? 710000000ull : kMaxFrequencyHz; return 0;
         case kParamTimestamp: p->value = uint64_t(nowNs()); return 0;
-        case kParamGmemBase: p->value = 0; return 0;
+        case kParamGmemBase: p->value = a6xx::activeChip().gmemBase; return 0;
         case kParamPriorities: p->value = 1; return 0;
         case kParamPpPgtable: p->value = 0; return 0;
         case kParamFaults: p->value = stats_.recoveries; return 0;
         case kParamSuspends: p->value = 0; return 0;
-        case kParamHighestBankBit: p->value = 14; return 0;
+        case kParamHighestBankBit: p->value = a630 ? 15 : 14; return 0;
         case kParamRaytracing: p->value = 0; return 0;
         case kParamUbwcSwizzle: p->value = 6; return 0;
-        case kParamMacrotileMode: p->value = 1; return 0;
+        case kParamMacrotileMode: p->value = a630 ? 0 : 1; return 0;
         default: return EINVAL;                                      // (kIOReturnBadArgument there: VA_START, VA_SIZE among them)
         }
     }

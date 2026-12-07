@@ -60,7 +60,9 @@ FILES = {
     "drivers/wifi/hakios.wifi.c": 'void h(void) { hakios_wifi_option("k_wifi_helper"); }\n',
     "wifi/lx/src/lx_bus.c": 'void i(void) { if (lx_os_option("k_wifi_lx")) {} }\n',
     # the loader
-    "xnuloader/loader.c": 'static void j(const char *c) { if (starts_with(c, "l_arg=") || starts_with(c, "ku_both=")) {} }\n',
+    "xnuloader/loader.c": ('static void j(const char *c) { if (starts_with(c, "l_arg=") || starts_with(c, "ku_both=")) {} }\n'
+                          'static const char floor_key[] = "l_floor=", unused_key[] = "not_l_unused=";\n'
+                          'static void j2(const char *token) { memcmp(token, floor_key, sizeof(floor_key) - 1); }\n'),
     # user space: strstr on the kern.bootargs buffer, and its own boot_arg() helper
     "userland/src/eagl.c": 'void k(char *arguments) { strstr(arguments, "u_strstr=1"); strstr(arguments, "ku_both="); }\n',
     "userland/src/init.c": 'static const char *\nboot_arg(const char *name)\n{ return 0; }\nvoid m(void) { boot_arg("u_helper"); }\n',
@@ -78,10 +80,10 @@ d = repo(FILES)
 try:
     got = found(d)
     for name, layers in (("k_direct", "k"), ("k_string", "k"), ("k_tunable", "k"), ("k_writeable", "k"), ("k_wrapped", "k"),
-                         ("k_wifi_helper", "k"), ("k_wifi_lx", "k"), ("l_arg", "l"), ("u_strstr", "u"), ("u_helper", "u"), ("u_hm_helper", "u"),
+                         ("k_wifi_helper", "k"), ("k_wifi_lx", "k"), ("l_arg", "l"), ("l_floor", "l"), ("u_strstr", "u"), ("u_helper", "u"), ("u_hm_helper", "u"),
                          ("ku_both", "klu")):
         check("found: %-14s layers %s" % (name, layers), got.get(name) == layers, "got %r" % got.get(name))
-    for name in ("not_k_no_definition", "adreno_zap", "metadata", "not_u_other", "not_k_dt", "name", "arguments"):
+    for name in ("not_k_no_definition", "adreno_zap", "metadata", "not_u_other", "not_k_dt", "not_l_unused", "name", "arguments"):
         check("NOT found: %s" % name, name not in got, "it is in the catalogue as %r" % got.get(name))
     check("drivers/ is scanned as well as xnu/files/", "k_tunable" in got)
     check("the groups: the GPU file's argument is under GPU and display", "## GPU and display" in run(d, "--markdown").stdout)
@@ -114,6 +116,29 @@ try:
     open(os.path.join(d, "configs", "symbols.tsv"), "w", newline="\n").write(run(d, "--symbols").stdout)
     r = run(d, "--check")
     check("--check: a configuration symbol whose argument nobody reads -> fails", r.returncode != 0 and "nobody_reads_this" in r.stdout, r.stdout)
+finally:
+    shutil.rmtree(d, ignore_errors=True)
+
+# Device repositories are ignored by the parent Git tree, but their registered drivers still read arguments.
+d = repo({
+    ".gitignore": "/devices/\n/socs/\n",
+    "devices/phone/drivers/audio/conf": "driver LOCAL\n\tfile bsd/dev/hakios.audio_local.c\n",
+    "devices/phone/drivers/audio/hakios.audio_local.c": 'void f(void) { PE_parse_boot_argn("device_audio", &v, 4); }\n',
+    "devices/phone/drivers/audio/options.h": 'static inline int x(void) { return PE_parse_boot_argn("device_header", &v, 4); }\n',
+    "devices/phone/drivers/audio/unregistered.c": 'void f(void) { PE_parse_boot_argn("not_registered", &v, 4); }\n',
+    "devices/phone/soc/drivers/core/conf": "standard bsd/dev/local_soc.c\n",
+    "devices/phone/soc/drivers/core/local_soc.c": 'void f(void) { PE_parse_boot_argn("device_soc", &v, 4); }\n',
+    "socs/chip/drivers/core/conf": "driver SOC_LOCAL\n\tfile bsd/dev/chip.c\n",
+    "socs/chip/drivers/core/chip.c": 'void f(void) { PE_parse_boot_argn("standalone_soc", &v, 4); }\n',
+    "devices/phone/vendor/unrelated.c": 'void f(void) { PE_parse_boot_argn("not_vendor", &v, 4); }\n',
+})
+try:
+    got = found(d)
+    for name in ("device_audio", "device_header", "device_soc", "standalone_soc"):
+        check("ignored local repository: " + name, got.get(name) == "k", got)
+    for name in ("not_registered", "not_vendor"):
+        check("local scan excludes " + name, name not in got, got)
+    check("device audio has the audio group", "## Audio and battery" in run(d, "--markdown").stdout)
 finally:
     shutil.rmtree(d, ignore_errors=True)
 

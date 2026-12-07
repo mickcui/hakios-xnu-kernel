@@ -8,6 +8,7 @@
 #                       ("xl ramdisk none" forgets it; the image sent with the kernel is then the root)
 #   xl screenshot [F]   save what is in the phone's framebuffer as a PNG (default logs/screen.png);
 #                       works during a run too (from another terminal)
+#   xl displaytrace [F] fetch the frozen binary display timeline (fb_timeline=1), without decoding or overwriting
 #   xl recording [F]    fetch the screen recording the last run made (rec_secs=N among XL_CMDLINE) and
 #                       make a video of it (default logs/recording.mp4)
 #   xl sound [F]        fetch the sound the last run recorded (rec_sound=N among XL_CMDLINE: the first N
@@ -41,6 +42,8 @@
 #               the small one the firmware starts on (the loader then watches from the first core, and a
 #               kernel that hangs still gets its log out); cpufreq=1 sets that core to its top speed;
 #               touchscreen=1 turns the touch screen on.
+#   XL_KERNEL   an explicit kernel file (missing files fail; never replaces ./hakios-kernel)
+#   XL_RAM_ONLY=1 require an already-booted loader with getvar ram-only=1; never auto-boot a normal loader
 #   XL_RAMDISK  the image sent with the kernel: the small one that is mounted on /redwood
 #               (default userland/root.apfs; "none" sends none). Without a system image in the
 #               phone's RAM it is the root itself (e.g. XL_RAMDISK=userland/hello).
@@ -56,8 +59,13 @@ cd "$(dirname "$(readlink -f "$0")")" || exit 1
 # On a Mac: flock, GNU timeout and stat, and Android's platform-tools, from tools/macos-bin (see its README)
 [ "$(uname)" = Darwin ] && PATH=$PWD/tools/macos-bin:$PWD/tools/macos-bin/platform-tools:$PATH
 # the kernel and the loader built here, or else the ones that come with the repository
-K=hakios-kernel                 # make kernel makes it
-[ -f $K ] || K=prebuilt/hakios-kernel
+# An explicitly selected diagnostic kernel must not fall back to a stable image.
+K=${XL_KERNEL:-hakios-kernel}    # make kernel makes the default
+if [ -n "${XL_KERNEL:-}" ]; then
+	[ -f "$K" ] || { echo "xl: explicit XL_KERNEL not found: $K" >&2; exit 1; }
+else
+	[ -f "$K" ] || K=prebuilt/hakios-kernel
+fi
 L=xnuloader/loader.efi
 if [ ! -f $L ]; then
 	L=prebuilt/loader.efi
@@ -136,6 +144,22 @@ firmware() {
 }
 
 enter() {
+	if [ "${XL_RAM_ONLY:-0}" = 1 ]; then
+		# Never auto-boot the normal loader in a zero-partition-write session.
+		# The caller must explicitly fastboot boot the separately verified diagnostic image.
+		is_loader && fb getvar ram-only | grep -Eq '(^|\(bootloader\) )ram-only: 1[[:space:]]*$' || {
+			echo "xl: RAM-only loader not confirmed; refusing automatic enter/reload. Boot the verified RAM-only image first." >&2
+			return 1
+		}
+		if [ -n "${XL_RAM_PROFILE:-}" ]; then
+			[ "$XL_RAM_PROFILE" = wifi-read-only-v1 ] &&
+			    fb getvar ram-only-profile | grep -Eq '(^|\(bootloader\) )ram-only-profile: wifi-read-only-v1[[:space:]]*$' || {
+				echo "xl: required Wi-Fi read-only profile not confirmed; refusing this loader" >&2
+				return 1
+			}
+		fi
+		return 0
+	fi
 	case "$(state)" in
 	loader) return 0 ;;
 	android) adb reboot bootloader; wait_for fastboot 60 || { echo "xl: phone did not reach fastboot"; return 1; } ;;
@@ -175,6 +199,12 @@ run() { # run <oem command> <label>
 		echo "xl: warning: a kernel has already run in this session of the loader, and a second one has died at once every time it was tried"
 	fi
 	enter || return 1
+	if [ "${XL_RAM_PROFILE:-}" = wifi-read-only-v1 ]; then
+		fb getvar wifi-session-used | grep -Eq '(^|\(bootloader\) )wifi-session-used: 0[[:space:]]*$' || {
+			echo "xl: Wi-Fi loader is not a confirmed unused session; physical cold reset required" >&2
+			return 2
+		}
+	fi
 	exec 8> $PHONE.run
 	flock -n 8 || { echo "xl: a run is in progress, started from $(cat $PHONE.who 2>/dev/null) (xl stop ends it)"; return 1; }
 	pwd > $PHONE.who
@@ -240,17 +270,31 @@ run() { # run <oem command> <label>
 		result=$(FB_TIMEOUT=$(( ${XL_SECS:-8} + 100 )) fb getvar result | grep '^result:')
 	fi
 	if [ -z "$result" ]; then
+		if [ "${XL_RAM_ONLY:-0}" = 1 ]; then
+			echo "xl: RAM-only run stopped answering; preserving RAM and logs, no automatic reboot/recovery" >&2
+			[ -f "$log.live" ] && echo "xl: last partial log: $log.live"
+			return 2
+		fi
 		echo "xl: no answer — the kernel hung; waiting for the watchdog to reset the phone"
 		[ -f "$log.live" ] && echo "xl: what the kernel said before it stopped answering: $log.live"
 		recover_phone
 		return 2
 	fi
 	fetch_log "$log"
-	touch $PHONE.ran                # (this session of the loader has run its kernel: see fresh_session)
 	ln -sf "$(basename "$log")" logs/last.log
 	echo "$result  [$log]"
 	case "$result" in
+	*not-started*)
+		echo "xl: loader refused the request before kernel execution; preserving evidence, no automatic retry/reboot" >&2
+		return 2 ;;
+	esac
+	touch $PHONE.ran                # (this session of the loader has run its kernel: see fresh_session)
+	case "$result" in
 	*hung*|*no-such-core*)
+		if [ "${XL_RAM_ONLY:-0}" = 1 ]; then
+			echo "xl: RAM-only run failed; preserving evidence, no automatic reboot" >&2
+			return 2
+		fi
 		# (bootcpu=N) the kernel is stuck on the core it was given and nothing can take the core back
 		echo "xl: the kernel did not come back from its core; restarting the phone"
 		fb reboot >/dev/null
@@ -262,6 +306,18 @@ run() { # run <oem command> <label>
 		echo "xl: XL_REBOOT_AFTER: the phone goes back to Android (it charges there)"
 		fb reboot >/dev/null
 	fi
+}
+
+displaytrace() { # displaytrace [new-file.bin]
+	enter || return 1
+	local out=${1:-logs/displaytrace-$(date +%Y%m%d-%H%M%S).bin}
+	[ ! -e "$out" ] || { echo "xl: refusing to overwrite $out" >&2; return 1; }
+	fb getvar display-trace | grep -Eq '(^|\(bootloader\) )display-trace: 1[[:space:]]*$' || {
+		echo "xl: loader does not support the display trace ABI" >&2; return 1;
+	}
+	fb oem displaytrace | grep -q OKAY || { echo "xl: no valid frozen trace (or the kernel is still running)" >&2; return 1; }
+	FB_TIMEOUT=120 fb get_staged "$out" >/dev/null || return 1
+	echo "xl: display timeline saved to $out (tools/display-timeline.py decodes it)"
 }
 
 recording() { # recording [file.mp4]
@@ -347,6 +403,22 @@ not_anothers_run() { # not_anothers_run <command>
 	return 1
 }
 
+if [ -n "${XL_RAM_PROFILE:-}" ] && [ "${XL_RAM_ONLY:-0}" != 1 ]; then
+	echo "xl: XL_RAM_PROFILE requires XL_RAM_ONLY=1" >&2
+	exit 1
+fi
+if [ "${XL_RAM_ONLY:-0}" = 1 ]; then
+	# A diagnostic hang must not automatically boot a writable installed OS.
+	XL_HOME=fastboot
+	if [ -n "${XL_REBOOT_AFTER:-}" ]; then
+		echo "xl: XL_REBOOT_AFTER is not allowed in a RAM-only session" >&2
+		exit 1
+	fi
+	case "$1" in
+	reboot|reload|hang) echo "xl: $1 is not allowed in a RAM-only session; use a deliberate physical reset" >&2; exit 1 ;;
+	esac
+fi
+
 # While a run is in progress the loader takes only what does not disturb the kernel: state, screenshot,
 # log, stop, reboot. Anything else would wait for nothing.
 case "$1" in
@@ -360,6 +432,7 @@ case "$1" in
 enter) enter && echo "xl: loader is up" ;;
 screenshot) screenshot "$2" ;;
 recording) recording "$2" ;;
+displaytrace) displaytrace "$2" ;;
 camera) camera "$2" ;;
 sound) sound "$2" ;;
 ramdisk) ramdisk "$2" ;;

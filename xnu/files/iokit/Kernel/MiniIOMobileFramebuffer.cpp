@@ -37,8 +37,13 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
 #include <IOKit/IOBufferMemoryDescriptor.h>
 
 #include "MiniIOSurface.h"
+#include "../../bsd/sys/hakios.target_copy.h"
+#include "../../bsd/sys/hakios.display_flip.h"
+#include "../../bsd/sys/hakios.display_dcs.h"
+#include "../../bsd/sys/hakios.display_rows.h"
 
 extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
+extern "C" void loader_log_line(const char * line);
 
 /* IOConnectCallMethod selectors of the framebuffer user client (Darwin userland 16.5) */
 enum {
@@ -270,6 +275,278 @@ static inline uint32_t refreshHz(void);
  */
 static TUNABLE(uint64_t, gIntfPhysical, "fb_intf", 0);
 
+/* Opt-in SDM845 diagnostics, independent of fb_beam: never used to schedule a frame.
+ * No TE/CTL/IRQ writes, no new waits, no change to the GPU timeout's existing policy.
+ * Sample every copy; print the first eight, every Nth, and a bounded number of anomalies.
+ * start/secs are diagnostic window seconds after this driver's start, not display delays. */
+/* Boot-arg fb_pp_diag=1: opt-in read-only SDM845 PINGPONG and surface-fence diagnostics. */
+static TUNABLE(uint32_t, gPPDiag, "fb_pp_diag", 0);
+/* Boot-arg fb_pp_start=N: diagnostic window start in seconds after driver startup. */
+static TUNABLE(uint32_t, gPPStart, "fb_pp_start", 60);
+/* Boot-arg fb_pp_secs=N: diagnostic window length in seconds (1 to 600). */
+static TUNABLE(uint32_t, gPPSeconds, "fb_pp_secs", 300);
+/* Boot-arg fb_pp_every=N: print every Nth sampled frame (1 to 600), plus bounded anomalies. */
+static TUNABLE(uint32_t, gPPEvery, "fb_pp_every", 60);
+
+/* Boot-arg fb_timeline=1: bounded binary RAM timeline, exported after return with oem displaytrace. */
+static TUNABLE(uint32_t, gTimeline, "fb_timeline", 0);
+/* Boot-arg fb_trace_mb=N: timeline capacity in MiB (8 to 128), never overwrites old records. */
+static TUNABLE(uint32_t, gTraceMB, "fb_trace_mb", 64);
+/* Boot-arg fb_trace_us=N: read-only hardware sampling interval in microseconds (1000 to 100000). */
+static TUNABLE(uint32_t, gTraceUS, "fb_trace_us", 1000);
+static struct hkdt_header * gDisplayTrace;
+static uint32_t gTraceCopySerial;
+/* Boot-arg fb_target_copy=1: select CPU-only staging and target copy policy (0 legacy, 1 full, 2 pixel damage). */
+static TUNABLE(uint32_t, gTargetCopy, "fb_target_copy", 0);
+/* Boot-arg fb_flip=2: SDM845 DPU 4.0 splash double-buffer flip (0 off; 2 splash slot0/slot1, mutually exclusive with fb_target_copy). */
+static TUNABLE(uint32_t, gFlip, "fb_flip", 0);
+static vm_offset_t gFlipMdss;
+static struct hkdf_state gFlipState;
+static struct hkdf_first_latch gFirstFlipLatch;
+/* Boot-arg fb_dcs=N: SDM845 DSI0 brightness control (0 off, 1 read-only DSI0 survey, 2 DCS 0x51 write + 0x52 readback + kern.hakios_brightness). */
+static TUNABLE(uint32_t, gDcs, "fb_dcs", 0);
+/* Boot-arg fb_rows=1: four-way scalar FNV row hashing & dual-buffer dirty band updates (0 off). */
+static TUNABLE(uint32_t, gRows, "fb_rows", 0);
+static struct hkdr_state gRowsState;
+static vm_offset_t gDcsDsi;
+static uint8_t *gDcsCmdVa;
+static IOLock *gDcsLock;
+static struct hkdcs_state gDcsState;
+static uint64_t gTargetPresentSerial;
+static uint32_t gTargetExternalEpoch, gTargetExternalWriters;
+extern "C" uint64_t loader_display_trace[3];
+
+bool
+MiniDisplayTraceEnabled(void)
+{
+	return gTimeline == 1 && gPPDiag == 1;
+}
+
+bool
+MiniDisplayTraceActive(void)
+{
+	struct hkdt_header * h = __atomic_load_n(&gDisplayTrace, __ATOMIC_ACQUIRE);
+	return h != NULL && __atomic_load_n(&h->state, __ATOMIC_ACQUIRE) == 1;
+}
+
+void
+MiniDisplayTraceAppend(struct hkdt_record * r)
+{
+	struct hkdt_header * h = __atomic_load_n(&gDisplayTrace, __ATOMIC_ACQUIRE);
+	if (h == NULL || __atomic_load_n(&h->state, __ATOMIC_ACQUIRE) != 1) {
+		return;
+	}
+	uint64_t slot = __atomic_fetch_add(&h->reserved_records, 1, __ATOMIC_RELAXED);
+	if (slot >= h->capacity) {
+		__atomic_fetch_add(&h->dropped_records, 1, __ATOMIC_RELAXED);
+		__atomic_fetch_or(&h->flags, HKDT_FULL, __ATOMIC_RELAXED);
+		return;
+	}
+	if (r->begin_us == 0) {
+		r->begin_us = micros(mach_absolute_time());
+	}
+	if (r->end_us == 0) {
+		r->end_us = micros(mach_absolute_time());
+	}
+	struct hkdt_record * out = (struct hkdt_record *) ((uint8_t *) h + HKDT_HEADER_BYTES) + slot;
+	/* A preempted producer leaves sequence=0; the decoder reports the hole, never fabricates an event.
+	 * No spinlock: a panic/return cannot deadlock on a producer halted on another core. */
+	memcpy((uint8_t *) out + sizeof(out->sequence), (uint8_t *) r + sizeof(r->sequence),
+	    sizeof(*r) - sizeof(r->sequence));
+	__atomic_store_n(&out->sequence, slot + 1, __ATOMIC_RELEASE);
+	__atomic_fetch_add(&h->committed_records, 1, __ATOMIC_RELAXED);
+}
+
+static void
+displayTraceFreeze(uint32_t flags)
+{
+	struct hkdt_header * h = __atomic_load_n(&gDisplayTrace, __ATOMIC_ACQUIRE);
+	if (h != NULL && __atomic_exchange_n(&h->state, 2, __ATOMIC_ACQ_REL) != 2) {
+		h->end_us = micros(mach_absolute_time());
+		__atomic_fetch_or(&h->flags, flags, __ATOMIC_RELAXED);
+	}
+}
+
+extern "C" void
+hakios_display_trace_quiesce(void)
+{
+	displayTraceFreeze(HKDT_EARLY_RETURN); /* no-op if the diagnostic window froze it already */
+}
+
+static void
+quiesceFlip(const char * phase)
+{
+	vm_offset_t mdss = __atomic_load_n(&gFlipMdss, __ATOMIC_ACQUIRE);
+	uint32_t restorePa = 0;
+
+	if (mdss == 0 || !hkdf_mark_quiesce(&gFlipState, &restorePa)) {
+		return;
+	}
+	volatile uint32_t *vig = (volatile uint32_t *)(mdss + HKDF_VIG0_OFF);
+	volatile uint32_t *ctl = (volatile uint32_t *)(mdss + HKDF_CTL0_OFF);
+	uint32_t before = vig[HKDF_VIG_SRC0_ADDR_OFF / 4];
+
+	__asm__ volatile ("dsb sy" ::: "memory");
+	vig[HKDF_VIG_SRC0_ADDR_OFF / 4] = restorePa;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	ctl[HKDF_CTL_FLUSH_OFF / 4] = HKDF_CTL_FLUSH_VIG0;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	uint64_t deadline;
+	nanoseconds_to_absolutetime((uint64_t)HKDF_FLUSH_TIMEOUT_US * NSEC_PER_USEC, &deadline);
+	deadline += mach_absolute_time();
+	uint32_t flush = ctl[HKDF_CTL_FLUSH_OFF / 4];
+	while ((flush & HKDF_CTL_FLUSH_VIG0) != 0 && mach_absolute_time() < deadline) {
+		__asm__ volatile ("yield" ::: "memory");
+		flush = ctl[HKDF_CTL_FLUSH_OFF / 4];
+	}
+	uint32_t readback = vig[HKDF_VIG_SRC0_ADDR_OFF / 4];
+	bool restored = hkdf_verify_restore(&gFlipState, readback, flush);
+	char line[176];
+	snprintf(line, sizeof(line),
+	    "\nfbflip: restore %s phase=%s before=%#x expected=%#x src0=%#x ctl_flush=%#x\n",
+	    restored ? "PASS" : "FAIL", phase, before, restorePa, readback, flush);
+	loader_log_line(line);
+}
+
+static void
+logFirstFlipLatch(const struct hkdf_latch_sample * sample)
+{
+	char line[192];
+	snprintf(line, sizeof(line), "\nfbflip: first latch %s observed_uptime_us=%lld counter_us=%llu src0=%#x expected=%#x\n",
+	    sample->readback_pa == sample->expected_pa ? "PASS" : "FAIL", (long long)sample->uptime_us,
+	    (unsigned long long)sample->counter_us, sample->readback_pa, sample->expected_pa);
+	loader_log_line(line);
+}
+
+extern "C" void
+hakios_display_flip_quiesce(void)
+{
+	/* The first latch can fall out of the circular console log before return. */
+	const struct hkdf_latch_sample *sample = hkdf_read_first_latch(&gFirstFlipLatch);
+	if (sample != NULL) {
+		logFirstFlipLatch(sample);
+	}
+	quiesceFlip("loader-return");
+}
+
+static bool
+dcsSendPacket(const uint8_t *packet, uint32_t len, uint32_t *usOut, uint32_t *statusOut, uint32_t *intrOut, uint32_t *ackOut)
+{
+	vm_offset_t dsi = __atomic_load_n(&gDcsDsi, __ATOMIC_ACQUIRE);
+	if (dsi == 0 || gDcsCmdVa == NULL || gDcsState.cmd_pa == 0 || len == 0 || len > 64) {
+		return false;
+	}
+	volatile uint32_t *reg = (volatile uint32_t *)dsi;
+	memcpy(gDcsCmdVa, packet, len);
+	__asm__ volatile ("dsb sy" ::: "memory");
+
+	uint32_t intr = reg[HKDCS_REG_INTR_CTRL / 4];
+	reg[HKDCS_REG_INTR_CTRL / 4] = (intr & HKDCS_INTR_MASK_KEEP) | HKDCS_INTR_CMD_DMA_DONE;
+	reg[HKDCS_REG_DMA_BASE / 4] = gDcsState.cmd_pa;
+	reg[HKDCS_REG_DMA_LEN / 4] = len;
+	__asm__ volatile ("dsb sy" ::: "memory");
+
+	uint64_t t0 = mach_absolute_time(), ns = 0;
+	reg[HKDCS_REG_TRIG_DMA / 4] = 1u;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	do {
+		intr = reg[HKDCS_REG_INTR_CTRL / 4];
+		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+	} while ((intr & HKDCS_INTR_CMD_DMA_DONE) == 0 && ns < (uint64_t)HKDCS_DMA_TIMEOUT_US * NSEC_PER_USEC);
+
+	if (usOut) *usOut = (uint32_t)(ns / NSEC_PER_USEC);
+	if (statusOut) *statusOut = reg[HKDCS_REG_STATUS0 / 4];
+	if (intrOut) *intrOut = intr;
+	if (ackOut) *ackOut = reg[HKDCS_REG_ACK_ERR / 4];
+	return (intr & HKDCS_INTR_CMD_DMA_DONE) != 0;
+}
+
+static bool
+dcsWriteBrightnessLocked(uint32_t level, bool verbose)
+{
+	uint8_t pk[8];
+	if (hkdcs_encode_brightness_51(level, pk) != HKDCS_OK) {
+		return false;
+	}
+	uint32_t us = 0, st = 0, intr = 0, ack = 0;
+	bool ok = dcsSendPacket(pk, 8, &us, &st, &intr, &ack);
+	if (ok) {
+		gDcsState.written = true;
+		gDcsState.current_level = level;
+		gDcsState.writes++;
+	} else {
+		gDcsState.errors++;
+	}
+	if (verbose || !ok) {
+		IOLog("fbdcs: write 0x51 level=%u (%02x %02x): dma=%s %u us status=%#x intr=%#x ack=%#x\n",
+		    level, pk[5], pk[6], ok ? "ok" : "TIMEOUT", us, st, intr, ack);
+	}
+	return ok;
+}
+
+static void
+dcsReadBrightness52Locked(const char *tag)
+{
+	vm_offset_t dsi = __atomic_load_n(&gDcsDsi, __ATOMIC_ACQUIRE);
+	if (dsi == 0) return;
+	uint8_t maxPk[4], rdPk[4];
+	hkdcs_encode_read_52(maxPk, rdPk);
+	uint32_t us1 = 0, us2 = 0, st = 0, intr = 0, ack = 0;
+	bool ok1 = dcsSendPacket(maxPk, 4, &us1, &st, &intr, &ack);
+	bool ok2 = ok1 && dcsSendPacket(rdPk, 4, &us2, &st, &intr, &ack);
+	uint64_t deadline;
+	nanoseconds_to_absolutetime(2000ULL * NSEC_PER_USEC, &deadline);
+	deadline += mach_absolute_time();
+	while (mach_absolute_time() < deadline) {
+		__asm__ volatile ("yield" ::: "memory");
+	}
+	volatile uint32_t *reg = (volatile uint32_t *)dsi;
+	uint32_t r0 = reg[HKDCS_REG_RDBK0 / 4];
+	uint32_t r1 = reg[HKDCS_REG_RDBK1 / 4];
+	IOLog("fbdcs: read 0x52 (%s): ok=%u/%u rdbk0=%#010x rdbk1=%#010x ack=%#x status=%#x\n",
+	    tag, ok1 ? 1u : 0u, ok2 ? 1u : 0u, r0, r1, reg[HKDCS_REG_ACK_ERR / 4], reg[HKDCS_REG_STATUS0 / 4]);
+}
+
+extern "C" void
+hakios_display_dcs_quiesce(void)
+{
+	if (!gDcsState.enabled || !gDcsState.written) {
+		return;
+	}
+	gDcsState.enabled = false;
+	uint32_t restore = gDcsState.initial_level >= HKDCS_LEVEL_MIN && gDcsState.initial_level <= HKDCS_LEVEL_MAX
+	    ? gDcsState.initial_level : HKDCS_LEVEL_DEFAULT;
+	(void)dcsWriteBrightnessLocked(restore, false);
+}
+
+static int
+hakios_brightness_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int level = (int)gDcsState.current_level;
+	int error = sysctl_handle_int(oidp, &level, 0, req);
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (!gDcsState.enabled || gDcsLock == NULL) {
+		return ENXIO;
+	}
+	if (level < (int)HKDCS_LEVEL_MIN || level > (int)HKDCS_LEVEL_MAX) {
+		return EINVAL;
+	}
+	IOLockLock(gDcsLock);
+	bool ok = gDcsState.enabled && dcsWriteBrightnessLocked((uint32_t)level, gDcsState.writes < 8);
+	IOLockUnlock(gDcsLock);
+	return ok ? 0 : EIO;
+}
+SYSCTL_PROC(_kern, OID_AUTO, hakios_fb_brightness, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
+    hakios_brightness_sysctl, "I", "SDM845 OLED panel brightness 2..1023 (DCS 0x51, gated by fb_dcs=2)");
+
+struct fb_pp_sample {
+	uint64_t begin, end;
+	uint32_t irq, irq2, enable, enable2, ctlStart[5];
+	uint32_t count[4], line[4];
+};
+
 static vm_offset_t
 panelInterface(void)
 {
@@ -367,6 +644,49 @@ public:
 	IOLock *        fSwapLock;              /* around the next five */
 	uint8_t         fSwap[SWAP_QUEUE][SWAP_SIZE];   /* the swaps on their way to the panel (fb_queue), from fSwapFirst on */
 	MiniIOSurface * fSwapSurfaces[SWAP_QUEUE][SWAP_LAYERS]; /* ... their surfaces, held from SwapEnd on: their maker may let go of them */
+	uint32_t        fSwapDrawn[SWAP_QUEUE][SWAP_LAYERS]; /* diagnostic enqueue fence, not a new synchronization primitive */
+	struct minisurf_lease fSwapLease[SWAP_QUEUE][SWAP_LAYERS];
+	bool fSourceFrameShown;
+	const struct minisurf_lease *fActiveSourceLease;
+	uint8_t *fTargetStage, *fTargetPrevious; /* CPU-only; NEVER programmed into SSPP */
+	uint64_t fTargetBytes, fTargetPresentID, fTargetWriteGeneration;
+	uint32_t fTargetPolicy, fTargetReason, fTargetEpoch, fTargetHistoryEpoch;
+	bool fTargetActive, fTargetHistoryValid;
+	void targetInit(void);
+	void targetBegin(void);
+	void targetCommit(bool validSource);
+	void targetEvent(uint32_t type, struct hktc_rect rect, uint32_t reason);
+	void targetGeometry(MiniIOSurface *s, const struct RowJob *job, int32_t dx, int32_t dy, int32_t dw, int32_t dh,
+	    uint32_t phase = HKDT_GEOM_APPLIED);
+	IOMemoryDescriptor * fFlipSlot1Desc;
+	IOMemoryMap *        fFlipSlot1Map;
+	uint8_t *            fFlipSlotBase[2];
+	uint64_t             fFlipReportAt;
+	void flipInit(void);
+	void flipBegin(void);
+	void flipCommit(bool validFrame);
+	uint8_t *flipOutputBase(void);
+	IOMemoryDescriptor * fDcsCmdDesc;
+	IOMemoryMap *        fDcsCmdMap;
+	void dcsInit(void);
+	uint64_t             fRowsReportAt;
+	bool                 fRowsSingleLayer;
+	bool                 fRowsFrameSkipped;
+	uint64_t        fPPDiagEpoch;
+	vm_offset_t     fPPDiagMap;
+	bool            fPPDiagTried, fPPDiagStopped;
+	uint32_t        fPPDiagFrames, fPPDiagTimeouts, fPPDiagChanged, fPPDiagPending, fPPDiagAnomalyLogs;
+	bool ppDiagActive(void);
+	void ppDiagConfig(void);
+	void ppDiagSample(struct fb_pp_sample * sample);
+	void ppDiagPrint(uint32_t swapID, const char * phase, const struct fb_pp_sample * sample);
+	vm_offset_t fTraceDSI;
+	uint32_t fTraceDSIMajor, fTraceDSIMinor, fTraceSwap, fTraceLayer;
+	bool fTraceDSIValid;
+	void traceInit(void);
+	void traceStart(void);
+	void traceHardware(uint32_t type);
+	static void traceSamplerMain(void * self, wait_result_t result);
 	unsigned        fSwapFirst, fSwapsWaiting;
 	/*
 	 * ... and not whenever the GPU happens to be done, but on a beat of the refresh rate
@@ -429,8 +749,8 @@ public:
 	void publishRefresh(void);
 	MiniIOSurface * defaultSurface(void);
 	void present(const uint8_t * swap);
-	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
-	void settle(const uint8_t * swap, MiniIOSurface ** surfaces);
+	void show(const uint8_t * swap, MiniIOSurface ** surfaces, const uint32_t * queuedDrawn, struct minisurf_lease *leases);
+	void settle(const uint8_t * swap, MiniIOSurface ** surfaces, const uint32_t *expectedDrawn);
 	bool fSettling;                 /* drawing the last frame again, filtered (fb_filter=2) */
 	bool fFilterFrame;              /* this frame came slowly: filtered as it is (fb_filter=2) */
 	void presenter(void);
@@ -452,9 +772,128 @@ public:
 	unsigned        fHelpersBusy, fHelpersStarted;
 	uint32_t *      fHelperBlend[7];
 	void record(MiniIOSurface * s);
+	virtual IOReturn setProperties(OSObject * properties) APPLE_KEXT_OVERRIDE;
 };
 
 OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
+
+static void
+dcsApplyNormalizedLevel(uint32_t dbv, const char *src)
+{
+	if (dbv < HKDCS_LEVEL_MIN) dbv = HKDCS_LEVEL_MIN;
+	if (dbv > HKDCS_LEVEL_MAX) dbv = HKDCS_LEVEL_MAX;
+	if (gDcsLock == NULL || !gDcsState.enabled) {
+		return;
+	}
+	IOLockLock(gDcsLock);
+	if (dbv != gDcsState.current_level) {
+		static uint32_t blLogged;
+		bool verbose = blLogged < 8;
+		if (verbose) blLogged++;
+		bool ok = dcsWriteBrightnessLocked(dbv, verbose);
+		if (verbose) {
+			IOLog("fbdcs: %s -> dbv=%u ok=%u\n", src, dbv, ok ? 1u : 0u);
+		}
+	}
+	IOLockUnlock(gDcsLock);
+}
+
+static uint32_t
+dcsNits16ToDbv(uint64_t nits16)
+{
+	/* 16.16 fixed-point nits (0..500 << 16) -> DBV 2..1023 */
+	uint64_t millinits = (nits16 * 1000ULL) >> 16;
+	if (millinits < 2000ULL) millinits = 2000ULL;
+	if (millinits > 500000ULL) millinits = 500000ULL;
+	return (uint32_t)(HKDCS_LEVEL_MIN + ((millinits - 2000ULL) * (HKDCS_LEVEL_MAX - HKDCS_LEVEL_MIN)) / (500000ULL - 2000ULL));
+}
+
+class AppleARMBacklight : public IOService
+{
+	OSDeclareDefaultStructors(AppleARMBacklight);
+public:
+	void publishBrightness(uint32_t dbv);
+	virtual IOReturn setProperties(OSObject * properties) APPLE_KEXT_OVERRIDE;
+};
+
+static AppleARMBacklight *gDcsBacklight;
+static IOService *gDcsBacklightParent;
+static uint32_t gDcsBacklightPublished;
+
+OSDefineMetaClassAndStructors(AppleARMBacklight, IOService);
+
+void
+AppleARMBacklight::publishBrightness(uint32_t dbv)
+{
+	OSDictionary *params = OSDictionary::withCapacity(1);
+	OSDictionary *bright = OSDictionary::withCapacity(3);
+	OSNumber *nMin = OSNumber::withNumber(0ULL, 32);
+	OSNumber *nMax = OSNumber::withNumber(65536ULL, 32);
+	uint64_t frac = ((uint64_t)(dbv > HKDCS_LEVEL_MIN ? dbv - HKDCS_LEVEL_MIN : 0) * 65536ULL) /
+	    (HKDCS_LEVEL_MAX - HKDCS_LEVEL_MIN);
+	if (frac > 65536ULL) frac = 65536ULL;
+	OSNumber *nVal = OSNumber::withNumber(frac, 32);
+	if (params != NULL && bright != NULL && nMin != NULL && nMax != NULL && nVal != NULL) {
+		bright->setObject("min", nMin);
+		bright->setObject("max", nMax);
+		bright->setObject("value", nVal);
+		params->setObject("brightness", bright);
+		setProperty("IODisplayParameters", params);
+	}
+	OSSafeReleaseNULL(params);
+	OSSafeReleaseNULL(bright);
+	OSSafeReleaseNULL(nMin);
+	OSSafeReleaseNULL(nMax);
+	OSSafeReleaseNULL(nVal);
+}
+
+IOReturn
+AppleARMBacklight::setProperties(OSObject * properties)
+{
+	OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
+	if (dict == NULL) {
+		return kIOReturnSuccess;
+	}
+	OSNumber *n = OSDynamicCast(OSNumber, dict->getObject("brightness"));
+	if (n == NULL) {
+		if (OSDictionary *params = OSDynamicCast(OSDictionary, dict->getObject("IODisplayParameters"))) {
+			if (OSDictionary *b = OSDynamicCast(OSDictionary, params->getObject("brightness"))) {
+				n = OSDynamicCast(OSNumber, b->getObject("value"));
+			}
+		}
+	}
+	if (n != NULL) {
+		uint64_t v = n->unsigned64BitValue();
+		if (v > 65536ULL) v = 65536ULL;
+		/* Perceptual gamma (~2.0) mapping 0..65536 -> DBV 2..1023 */
+		uint64_t dbv = HKDCS_LEVEL_MIN + ((v * v) * (HKDCS_LEVEL_MAX - HKDCS_LEVEL_MIN)) / (65536ULL * 65536ULL);
+		dcsApplyNormalizedLevel((uint32_t)dbv, "AppleARMBacklight:brightness");
+		publishBrightness((uint32_t)dbv);
+		return kIOReturnSuccess;
+	}
+	/* Ignore 0 nits: iOS 16 backboardd sends 0 for nits keys alongside real "brightness" when no nits table exists. */
+	if ((n = OSDynamicCast(OSNumber, dict->getObject("brightness-nits"))) != NULL && n->unsigned64BitValue() != 0) {
+		uint32_t dbv = dcsNits16ToDbv(n->unsigned64BitValue());
+		dcsApplyNormalizedLevel(dbv, "AppleARMBacklight:brightness-nits");
+		publishBrightness(dbv);
+	}
+	return kIOReturnSuccess;
+}
+
+IOReturn
+IOMobileFramebuffer::setProperties(OSObject * properties)
+{
+	OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
+	if (dict != NULL) {
+		if (OSNumber *n = OSDynamicCast(OSNumber, dict->getObject("IOMFBBrightnessLevel"))) {
+			if (n->unsigned64BitValue() != 0) {
+				dcsApplyNormalizedLevel(dcsNits16ToDbv(n->unsigned64BitValue()), "IOMFB:IOMFBBrightnessLevel");
+			}
+			return kIOReturnSuccess;
+		}
+	}
+	return IOService::setProperties(properties);
+}
 
 static void
 setNumber(OSDictionary * dict, const char * key, uint64_t value)
@@ -581,6 +1020,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	if (gMeasure && kernel_thread_start(measurePanel, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
+	fPPDiagEpoch = mach_absolute_time();
 	fLock = IOLockAlloc();
 	fSwapLock = IOLockAlloc();
 	if (panel_thread_start(&IOMobileFramebuffer::presenterMain, this, &thread) != KERN_SUCCESS) {
@@ -664,6 +1104,10 @@ IOMobileFramebuffer::start(IOService * provider)
 		}
 	}
 
+	traceInit();
+	targetInit();
+	flipInit();
+	dcsInit();
 	setProperty(kIOUserClientClassKey, "IOMobileFramebufferUserClient");
 	/* for who draws with the GPU (userland/src/eagl.c): a frame need not be waited for before it is handed over */
 	setProperty("HakiosWaitsForGPU", kOSBooleanTrue);
@@ -813,6 +1257,12 @@ sample_at(int64_t i, int64_t in, int64_t out)
 #define DST_LIMIT       (1 << 24)
 
 struct RowJob {
+	uint8_t *output;
+	bool staging;
+	MiniIOSurface * traceSurface;
+	const struct minisurf_lease *traceLease;
+	uint32_t traceSwap, traceLayer;
+	bool traceSettling;
 	const uint8_t * pixels;
 	uint32_t        stride;
 	int32_t         sx, sy, sw, sh, px0, py0, px1, py1, cx0, cx1;
@@ -822,13 +1272,427 @@ struct RowJob {
 };
 
 void
+IOMobileFramebuffer::targetInit(void)
+{
+	if (gTargetCopy == 0) return;
+	fTargetBytes = (uint64_t)fRowBytes * fPanelHeight;
+	if ((gTargetCopy != 1 && gTargetCopy != 2) || !MiniSurfaceLeaseEnabled() || !vinfo.v_physaddr ||
+	    !hktc_layout(fPanelWidth, fPanelHeight, fRowBytes, fTargetBytes)) {
+		IOLog("targetcopy: requested mode refused (requires valid layout/PA and Source Lease); legacy path only\n");
+		return;
+	}
+	fTargetStage = (uint8_t *)IOMallocData(fTargetBytes);
+	fTargetPrevious = (uint8_t *)IOMallocData(fTargetBytes);
+	if (!fTargetStage || !fTargetPrevious) {
+		if (fTargetStage) IOFreeData(fTargetStage, fTargetBytes);
+		if (fTargetPrevious) IOFreeData(fTargetPrevious, fTargetBytes);
+		fTargetStage = fTargetPrevious = NULL;
+		IOLog("targetcopy: CPU staging allocation failed; experiment NOT active\n");
+		return;
+	}
+	fTargetPolicy = gTargetCopy;
+	struct hkdt_header *traceHeader = __atomic_load_n(&gDisplayTrace, __ATOMIC_ACQUIRE);
+	if (traceHeader != NULL) {
+		uint32_t meta[5] = {HKDT_TARGET_META_MAGIC, fTargetPolicy, fWidth, fHeight, gTargetCopy};
+		memcpy(traceHeader->reserved, meta, sizeof(meta));
+	}
+	IOLog("targetcopy: policy=%u CPU-only staging/history=%llu bytes each, target PA=%#llx stride=%u; SSPP unchanged\n",
+	    fTargetPolicy, fTargetBytes, vinfo.v_physaddr, fRowBytes);
+}
+
+void
+IOMobileFramebuffer::targetBegin(void)
+{
+	if (!fTargetPolicy || fTargetActive) return;
+	fTargetPresentID = __atomic_add_fetch(&gTargetPresentSerial, 1, __ATOMIC_RELAXED);
+	fTargetReason = fSettling ? HKDT_TGT_SETTLE : 0;
+	fTargetEpoch = __atomic_load_n(&gTargetExternalEpoch, __ATOMIC_ACQUIRE);
+	if (!fTargetHistoryValid || fTargetEpoch != fTargetHistoryEpoch ||
+	    __atomic_load_n(&gTargetExternalWriters, __ATOMIC_ACQUIRE)) {
+		fTargetReason |= !fTargetHistoryValid ? HKDT_TGT_INITIAL : HKDT_TGT_EXTERNAL;
+		if (fTargetEpoch != fTargetHistoryEpoch || __atomic_load_n(&gTargetExternalWriters, __ATOMIC_ACQUIRE))
+			fTargetReason |= HKDT_TGT_EXTERNAL;
+		/* First frame / observed out-of-band writer: seed only from the current target,
+		 * never guess untouched pixels. This is a CPU snapshot, not a scanout buffer. */
+		memcpy(fTargetStage, fBase, fTargetBytes);
+		memcpy(fTargetPrevious, fTargetStage, fTargetBytes);
+	}
+	fTargetActive = true;
+}
+
+void
+IOMobileFramebuffer::targetEvent(uint32_t type, struct hktc_rect rect, uint32_t reason)
+{
+	struct hkdt_record r = {};
+	r.type = type;
+	r.begin_us = r.end_us = micros(mach_absolute_time());
+	struct hkdt_target_data *d = &r.data.target_copy;
+	d->present_id = fTargetPresentID;
+	d->write_generation = fTargetWriteGeneration;
+	d->buffer_pa = vinfo.v_physaddr;
+	d->swap = fTraceSwap; d->policy = fTargetPolicy;
+	d->x0 = rect.x0; d->y0 = rect.y0; d->x1 = rect.x1; d->y1 = rect.y1;
+	d->stride = fRowBytes; d->reason = reason;
+	d->external_epoch = __atomic_load_n(&gTargetExternalEpoch, __ATOMIC_ACQUIRE);
+	if (hktc_rect_valid(rect, fPanelWidth, fPanelHeight) && !hktc_empty(rect)) {
+		d->offset = hktc_offset(rect, fRowBytes);
+		d->span_bytes = hktc_span(rect, fRowBytes);
+		d->copied_bytes = hktc_bytes(rect);
+		d->row_bytes = (rect.x1-rect.x0)*4; d->rows = rect.y1-rect.y0;
+	}
+	MiniDisplayTraceAppend(&r);
+}
+
+void
+IOMobileFramebuffer::targetCommit(bool validSource)
+{
+	if (!fTargetActive) return;
+	struct hktc_rect rect = {0,0,0,0};
+	struct hktc_rect full = {0,0,fPanelWidth,fPanelHeight};
+	if (!validSource) {
+		targetEvent(HKDT_TARGET_INVALID, rect, fTargetReason | HKDT_TGT_ERROR);
+		fTargetHistoryValid = fTargetActive = false;
+		return;
+	}
+	/* BOTH A and B run the same exact comparison and full history update.
+	 * Only the final target-write rectangle differs. No source ROI/scaling changes. */
+	int changed = hktc_damage(fTargetStage, fTargetPrevious, fPanelWidth, fPanelHeight,
+	    fRowBytes, fTargetBytes, &rect);
+	if (changed < 0) {
+		targetEvent(HKDT_TARGET_INVALID, full, fTargetReason | HKDT_TGT_ERROR);
+		fTargetHistoryValid = fTargetActive = false;
+		return;
+	}
+	if (fTargetPolicy == 1 || (fTargetReason & (HKDT_TGT_INITIAL | HKDT_TGT_EXTERNAL))) rect = full;
+	if (hktc_empty(rect)) {
+		targetEvent(HKDT_TARGET_SKIP, rect, fTargetReason);
+	} else {
+		fTargetWriteGeneration++;
+		targetEvent(HKDT_TARGET_BEGIN, rect, fTargetReason);
+		bool copied = hktc_copy(fBase, fTargetStage, fPanelWidth, fPanelHeight, fRowBytes, fTargetBytes, rect);
+		/* CPU stores issued, NOT device-visible completion and NOT PP FRAME_DONE. */
+		targetEvent(copied ? HKDT_TARGET_END : HKDT_TARGET_INVALID, rect,
+		    fTargetReason | (copied ? 0 : HKDT_TGT_ERROR));
+		if (!copied) { fTargetHistoryValid = fTargetActive = false; return; }
+	}
+	memcpy(fTargetPrevious, fTargetStage, fTargetBytes);
+	fTargetHistoryEpoch = __atomic_load_n(&gTargetExternalEpoch, __ATOMIC_ACQUIRE);
+	fTargetHistoryValid = fTargetHistoryEpoch == fTargetEpoch &&
+	    __atomic_load_n(&gTargetExternalWriters, __ATOMIC_ACQUIRE) == 0;
+	if (!fTargetHistoryValid) targetEvent(HKDT_TARGET_INVALID, full, HKDT_TGT_EXTERNAL);
+	fTargetActive = false;
+}
+
+void
+IOMobileFramebuffer::flipInit(void)
+{
+	fFlipSlotBase[0] = fBase;
+	fFlipSlotBase[1] = NULL;
+	if (gFlip == 0) {
+		return;
+	}
+	if (gFlip != 2 || gTargetCopy != 0) {
+		IOLog("fbflip: refused (fb_flip=%u fb_target_copy=%u); single-buffer path kept\n", gFlip, gTargetCopy);
+		return;
+	}
+	char kver[96] = {};
+	if (!PE_parse_boot_argn("hakios_kver", kver, sizeof(kver)) || strnstr(kver, "-sdm845-", sizeof(kver)) == NULL) {
+		IOLog("fbflip: refused (non-sdm845 kernel version '%s'); single-buffer path kept\n", kver);
+		return;
+	}
+	uint64_t slot1Pa = 0, fbBytes = 0;
+	int lerr = hkdf_compute_slot1_pa(vinfo.v_physaddr, fPanelWidth, fPanelHeight, fRowBytes,
+	    HKDF_SPLASH_SIZE, &slot1Pa, &fbBytes);
+	if (lerr != HKDF_OK) {
+		IOLog("fbflip: refused layout err=%d (boot_pa=%#llx %ux%u stride=%u)\n",
+		    lerr, vinfo.v_physaddr, fPanelWidth, fPanelHeight, fRowBytes);
+		return;
+	}
+	vm_offset_t mdss = ml_io_map(HKDF_MDSS_BASE, HKDF_MDSS_MAP_SIZE);
+	if (mdss == 0) {
+		IOLog("fbflip: refused (MDSS map failed)\n");
+		return;
+	}
+	volatile uint32_t *top = (volatile uint32_t *)mdss;
+	volatile uint32_t *ctl = (volatile uint32_t *)(mdss + HKDF_CTL0_OFF);
+	volatile uint32_t *vig = (volatile uint32_t *)(mdss + HKDF_VIG0_OFF);
+	uint32_t hwVer = top[0];
+	uint32_t ctlTop = ctl[HKDF_CTL_TOP_OFF / 4];
+	uint32_t ctlLm0 = ctl[HKDF_CTL_LM0_OFF / 4];
+	uint32_t ctlFlush = ctl[HKDF_CTL_FLUSH_OFF / 4];
+	uint32_t vigSize = vig[HKDF_VIG_SRC_SIZE_OFF / 4];
+	uint32_t vigStride = vig[HKDF_VIG_SRC_YSTRIDE_OFF / 4];
+	uint32_t vigAddr = vig[HKDF_VIG_SRC0_ADDR_OFF / 4];
+	int hwErr = hkdf_validate_hw(hwVer, ctlTop, ctlLm0, ctlFlush, vigSize, vigStride, vigAddr,
+	    fPanelWidth, fPanelHeight, fRowBytes, (uint32_t)vinfo.v_physaddr);
+	if (hwErr != HKDF_OK) {
+		IOLog("fbflip: refused hw err=%d (ver=%#x top=%#x lm0=%#x flush=%#x vig=%#x/%u@%#x expected=%#llx)\n",
+		    hwErr, hwVer, ctlTop, ctlLm0, ctlFlush, vigSize, vigStride, vigAddr, vinfo.v_physaddr);
+		return;
+	}
+	vm_size_t mapBytes = round_page((vm_size_t)fbBytes);
+	IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)slot1Pa,
+	    mapBytes, kIODirectionInOut);
+	IOMemoryMap *map = desc != NULL ? desc->map(kIOMapAnywhere | kIOMapWriteCombineCache) : NULL;
+	if (desc == NULL || map == NULL || map->getVirtualAddress() == 0) {
+		if (map != NULL) map->release();
+		if (desc != NULL) desc->release();
+		IOLog("fbflip: refused (slot1 map failed at %#llx, %llu bytes)\n", slot1Pa, (uint64_t)mapBytes);
+		return;
+	}
+	fFlipSlot1Desc = desc;
+	fFlipSlot1Map = map;
+	fFlipSlotBase[0] = fBase;
+	fFlipSlotBase[1] = (uint8_t *)map->getVirtualAddress();
+	memcpy(fFlipSlotBase[1], fBase, fbBytes);
+	hkdf_init_state(&gFlipState, (uint32_t)vinfo.v_physaddr, (uint32_t)slot1Pa, fbBytes);
+	__atomic_store_n(&gFlipMdss, mdss, __ATOMIC_RELEASE);
+	fFlipReportAt = mach_absolute_time();
+	IOLog("fbflip: enabled SDM845 splash double-buffer slot0=%#x slot1=%#x bytes=%llu (DPU %#x)\n",
+	    gFlipState.slot_pa[0], gFlipState.slot_pa[1], fbBytes, hwVer);
+}
+
+uint8_t *
+IOMobileFramebuffer::flipOutputBase(void)
+{
+	if (gFlipState.drawing_back && fFlipSlotBase[gFlipState.pending_slot & 1u] != NULL) {
+		return fFlipSlotBase[gFlipState.pending_slot & 1u];
+	}
+	return fBase;
+}
+
+void
+IOMobileFramebuffer::flipBegin(void)
+{
+	vm_offset_t mdss = __atomic_load_n(&gFlipMdss, __ATOMIC_ACQUIRE);
+	if (mdss == 0 || !gFlipState.enabled || gFlipState.faulted) {
+		return;
+	}
+	volatile uint32_t *ctl = (volatile uint32_t *)(mdss + HKDF_CTL0_OFF);
+	uint64_t waitStart = mach_absolute_time();
+	uint64_t deadline;
+	nanoseconds_to_absolutetime((uint64_t)HKDF_FLUSH_TIMEOUT_US * NSEC_PER_USEC, &deadline);
+	deadline += waitStart;
+	bool cleared = (ctl[HKDF_CTL_FLUSH_OFF / 4] & HKDF_CTL_FLUSH_VIG0) == 0;
+	while (!cleared && mach_absolute_time() < deadline) {
+		__asm__ volatile ("yield" ::: "memory");
+		cleared = (ctl[HKDF_CTL_FLUSH_OFF / 4] & HKDF_CTL_FLUSH_VIG0) == 0;
+	}
+	uint32_t waitedUs = 0;
+	if (!cleared || mach_absolute_time() > waitStart) {
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time() - waitStart, &ns);
+		waitedUs = (uint32_t)(ns / NSEC_PER_USEC);
+	}
+	if (!hkdf_begin_frame(&gFlipState, cleared, waitedUs)) {
+		IOLog("fbflip: flush wait timed out (%u us, timeouts=%u); disabling flip and restoring boot_pa=%#x\n",
+		    waitedUs, gFlipState.timeouts, gFlipState.boot_pa);
+		quiesceFlip("frame-timeout");
+		return;
+	}
+	if (gFlipState.flips != 0 && hkdf_read_first_latch(&gFirstFlipLatch) == NULL) {
+		volatile uint32_t *vig = (volatile uint32_t *)(mdss + HKDF_VIG0_OFF);
+		uint32_t addr = vig[HKDF_VIG_SRC0_ADDR_OFF / 4];
+		uint32_t expected = gFlipState.slot_pa[gFlipState.active_slot];
+		uint64_t observed = mach_absolute_time();
+		clock_sec_t bootSec, nowSec;
+		clock_usec_t bootUsec, nowUsec;
+		clock_get_boottime_microtime(&bootSec, &bootUsec);
+		clock_get_calendar_microtime(&nowSec, &nowUsec);
+		int64_t uptimeUs = ((int64_t)nowSec - (int64_t)bootSec) * USEC_PER_SEC +
+		    (int64_t)nowUsec - (int64_t)bootUsec;
+		struct hkdf_latch_sample sample = { micros(observed), uptimeUs, addr, expected };
+		hkdf_record_first_latch(&gFirstFlipLatch, &sample);
+		if (addr != expected) {
+			logFirstFlipLatch(&sample);
+		}
+	}
+}
+
+void
+IOMobileFramebuffer::flipCommit(bool validFrame)
+{
+	vm_offset_t mdss = __atomic_load_n(&gFlipMdss, __ATOMIC_ACQUIRE);
+	uint32_t nextPa = 0;
+	if (mdss == 0 || !hkdf_commit_frame(&gFlipState, validFrame, &nextPa)) {
+		return;
+	}
+	volatile uint32_t *vig = (volatile uint32_t *)(mdss + HKDF_VIG0_OFF);
+	volatile uint32_t *ctl = (volatile uint32_t *)(mdss + HKDF_CTL0_OFF);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	vig[HKDF_VIG_SRC0_ADDR_OFF / 4] = nextPa;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	ctl[HKDF_CTL_FLUSH_OFF / 4] = HKDF_CTL_FLUSH_VIG0;
+	__asm__ volatile ("dsb sy" ::: "memory");
+
+	uint64_t now = mach_absolute_time(), elapsedNs = 0;
+	absolutetime_to_nanoseconds(now - fFlipReportAt, &elapsedNs);
+	if (elapsedNs >= 5ULL * NSEC_PER_SEC) {
+		IOLog("fbflip: flips=%llu waits=%llu wait_max_us=%u timeouts=%u active_slot=%u pa=%#x\n",
+		    gFlipState.flips, gFlipState.waits, gFlipState.wait_max_us, gFlipState.timeouts,
+		    gFlipState.active_slot, nextPa);
+		fFlipReportAt = now;
+	}
+}
+
+void
+IOMobileFramebuffer::dcsInit(void)
+{
+	if (gDcs == 0) {
+		return;
+	}
+	char kver[96] = {};
+	if (!PE_parse_boot_argn("hakios_kver", kver, sizeof(kver)) || strnstr(kver, "-sdm845-", sizeof(kver)) == NULL) {
+		IOLog("fbdcs: refused (non-sdm845 kernel '%s')\n", kver);
+		return;
+	}
+	vm_offset_t dsi = ml_io_map(HKDCS_DSI0_BASE, HKDCS_DSI0_MAP_SIZE);
+	if (dsi == 0) {
+		IOLog("fbdcs: refused (DSI0 map failed)\n");
+		return;
+	}
+	volatile uint32_t *reg = (volatile uint32_t *)dsi;
+	uint32_t major = reg[HKDCS_REG_VERSION / 4] >> 24;
+	uint32_t minor = reg[HKDCS_REG_MINOR / 4];
+	uint32_t ctrl = reg[HKDCS_REG_CTRL / 4];
+	uint32_t status0 = reg[HKDCS_REG_STATUS0 / 4];
+	uint32_t cmdDma = reg[HKDCS_REG_CMD_DMA_CTRL / 4];
+	uint32_t dmaBase = reg[HKDCS_REG_DMA_BASE / 4];
+	uint32_t dmaLen = reg[HKDCS_REG_DMA_LEN / 4];
+	uint32_t trig = reg[HKDCS_REG_TRIG_CTRL / 4];
+	uint32_t intr = reg[HKDCS_REG_INTR_CTRL / 4];
+	uint32_t ack = reg[HKDCS_REG_ACK_ERR / 4];
+	IOLog("fbdcs: DSI0 survey major=%u minor=%#x ctrl=%#x status0=%#x cmd_dma=%#x dma_base=%#x dma_len=%#x trig=%#x intr=%#x ack=%#x\n",
+	    major, minor, ctrl, status0, cmdDma, dmaBase, dmaLen, trig, intr, ack);
+	if (gDcs == 1) {
+		return; /* read-only survey mode */
+	}
+	if (gDcs != 2 && gDcs != 3) {
+		IOLog("fbdcs: unsupported fb_dcs=%u; staying off\n", gDcs);
+		return;
+	}
+	int verr = hkdcs_validate_dsi0(major, minor, ctrl, trig);
+	if (verr != HKDCS_OK) {
+		IOLog("fbdcs: refused DSI0 precheck err=%d\n", verr);
+		return;
+	}
+	uint64_t cmdPa = 0;
+	if (hkdcs_compute_cmd_pa(vinfo.v_physaddr, HKDCS_SPLASH_SIZE, &cmdPa) != HKDCS_OK) {
+		IOLog("fbdcs: refused command buffer address (boot_pa=%#llx)\n", vinfo.v_physaddr);
+		return;
+	}
+	IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)cmdPa,
+	    (IOByteCount)HKDCS_CMD_PAGE_SIZE, kIODirectionInOut);
+	IOMemoryMap *map = desc != NULL ? desc->map(kIOMapAnywhere | kIOMapWriteCombineCache) : NULL;
+	if (desc == NULL || map == NULL || map->getVirtualAddress() == 0) {
+		if (map != NULL) map->release();
+		if (desc != NULL) desc->release();
+		IOLog("fbdcs: refused (cmd page map failed at %#llx)\n", cmdPa);
+		return;
+	}
+	gDcsLock = IOLockAlloc();
+	if (gDcsLock == NULL) {
+		map->release();
+		desc->release();
+		return;
+	}
+	fDcsCmdDesc = desc;
+	fDcsCmdMap = map;
+	gDcsCmdVa = (uint8_t *)map->getVirtualAddress();
+	gDcsState.cmd_pa = (uint32_t)cmdPa;
+	gDcsState.initial_level = HKDCS_LEVEL_DEFAULT;
+	gDcsState.current_level = HKDCS_LEVEL_DEFAULT;
+	__atomic_store_n(&gDcsDsi, dsi, __ATOMIC_RELEASE);
+
+	IOLockLock(gDcsLock);
+	dcsReadBrightness52Locked("before");
+	bool ok = dcsWriteBrightnessLocked(HKDCS_LEVEL_DEFAULT, true);
+	dcsReadBrightness52Locked("after-512");
+	if (ok) {
+		gDcsState.enabled = true;
+	}
+	IOLockUnlock(gDcsLock);
+	IOLog("fbdcs: enabled=%u mode=%u cmd_pa=%#x sysctl=kern.hakios_brightness (2..1023)\n",
+	    gDcsState.enabled ? 1u : 0u, gDcs, gDcsState.cmd_pa);
+	if (gDcs == 3 && gDcsState.enabled) {
+		gDcsBacklightParent = this;
+		this->retain();
+		IOLog("fbdcs: deferred native AppleARMBacklight registration until 60th vsync (fb_dcs=3)\n");
+	}
+}
+
+static void
+dcsMaybePublishBacklight(uint64_t vsync_count)
+{
+	if (gDcs != 3 || !gDcsState.enabled || vsync_count < 60) {
+		return;
+	}
+	if (!__sync_bool_compare_and_swap(&gDcsBacklightPublished, 0, 1)) {
+		return;
+	}
+	IOService *fb = gDcsBacklightParent;
+	gDcsBacklightParent = NULL;
+	if (fb == NULL) {
+		return;
+	}
+	AppleARMBacklight *bl = OSTypeAlloc(AppleARMBacklight);
+	if (bl != NULL && bl->init() && bl->attach(fb)) {
+		bl->setName("backlight");
+		bl->setProperty("backlight-control", kOSBooleanTrue);
+		gDcsBacklight = bl;
+		bl->publishBrightness(gDcsState.current_level);
+		bl->registerService();
+		IOLog("fbdcs: registered native AppleARMBacklight at vsync %llu (backlight-control=true, brightness 0..65536)\n",
+		    vsync_count);
+	} else {
+		IOLog("fbdcs: failed to register native AppleARMBacklight\n");
+		OSSafeReleaseNULL(bl);
+	}
+	fb->release();
+}
+
+void
+IOMobileFramebuffer::targetGeometry(MiniIOSurface *s, const RowJob *job, int32_t dx, int32_t dy, int32_t dw, int32_t dh, uint32_t phase)
+{
+	if (!fTargetActive) return;
+	struct hkdt_record r = {};
+	r.type = HKDT_TARGET_LAYER;
+	r.flags = phase | (job->filter ? HKDT_GEOM_FILTER : 0) | (job->unscaled ? HKDT_GEOM_UNSCALED : 0);
+	struct hkdt_geometry_data *d = &r.data.geometry;
+	d->present_id = fTargetPresentID; d->object_id = s->diagObjectID;
+	d->src[0]=job->sx; d->src[1]=job->sy; d->src[2]=job->sw; d->src[3]=job->sh;
+	d->dst[0]=dx; d->dst[1]=dy; d->dst[2]=dw; d->dst[3]=dh;
+	d->clip[0]=job->cx0; d->clip[1]=job->ry0; d->clip[2]=job->cx1; d->clip[3]=job->ry1;
+	d->swap=fTraceSwap; d->layer=fTraceLayer; d->sid=s->sid;
+	d->source_stride=job->stride; d->target_stride=fRowBytes;
+	d->surface_width=s->info.width; d->surface_height=s->info.height;
+	MiniDisplayTraceAppend(&r);
+}
+
+void
 IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow)
 {
 	const uint8_t * pixels = job->pixels;
 	uint32_t stride = job->stride;
 	int32_t sx = job->sx, sy = job->sy, sw = job->sw, sh = job->sh;
-	int32_t px0 = job->px0, py0 = job->py0, px1 = job->px1, py1 = job->py1, cx0 = job->cx0, cx1 = job->cx1;
+	int32_t px0 = job->px0, py0 = job->py0, py1 = job->py1, cx0 = job->cx0, cx1 = job->cx1;
 	bool filter = job->filter;
+	bool tracing = MiniDisplayTraceActive();
+	struct hkdt_record trace = {};
+	if (tracing) {
+		trace.type = HKDT_COPY_BEGIN;
+		trace.flags = (job->traceSettling ? HKDT_SETTLE : 0) | (job->staging ? HKDT_STAGING_COPY : 0);
+		trace.data.gpu.swap = job->traceSwap;
+		trace.data.gpu.layer = job->traceLayer;
+		trace.data.gpu.target = __atomic_add_fetch(&gTraceCopySerial, 1, __ATOMIC_RELAXED); /* copy operation ID */
+		trace.data.gpu.source_va = (uint64_t) (uintptr_t) pixels;
+		trace.data.gpu.destination_va = (uint64_t) (uintptr_t) job->output;
+		trace.data.gpu.aux[0] = (uint32_t) y0;
+		trace.data.gpu.aux[1] = (uint32_t) y1;
+		trace.data.gpu.aux[2] = stride;
+		trace.data.gpu.aux[3] = fRowBytes;
+		MiniIOSurfaceTrace(job->traceSurface, &trace, job->traceLease);
+	}
 
 	for (int32_t y = y0; y < y1; y++) {
 		const uint32_t * from;
@@ -837,7 +1701,7 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 		if (y < 0 || (uint32_t) y >= fPanelHeight) {
 			continue;
 		}
-		to = (uint32_t *) (fBase + (size_t) y * fRowBytes);
+		to = (uint32_t *) (job->output + (size_t) y * fRowBytes);
 		if (job->unscaled) {
 			/* not scaled at all */
 			memcpy(to + px0, pixels + (size_t) (sy + y - py0) * stride + (size_t) sx * 4, (size_t) sw * 4);
@@ -895,6 +1759,12 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 				to[x] = from[fColumn[x]];
 			}
 		}
+	}
+	if (tracing) {
+		trace.type = HKDT_COPY_END;
+		trace.begin_us = micros(mach_absolute_time()); /* CPU rows finished BEFORE the following GPU snapshot */
+		trace.end_us = 0;
+		MiniIOSurfaceTrace(job->traceSurface, &trace, job->traceLease);
 	}
 }
 
@@ -1080,6 +1950,12 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	int32_t px0, py0, px1, py1, cx0, cx1;
 	bool filter = gFilter == 1 || (gFilter == 2 && (fSettling || fFilterFrame));
 	RowJob job;
+	if (fTargetActive) {
+		RowJob input = {};
+		input.sx=sx; input.sy=sy; input.sw=sw; input.sh=sh;
+		input.stride=s->info.bytesPerRow; input.filter=filter;
+		targetGeometry(s, &input, dx, dy, dw, dh, HKDT_GEOM_INPUT);
+	}
 
 	if (sw <= 0 || sh <= 0) {
 		sx = sy = 0;
@@ -1091,11 +1967,11 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 		dw = (int32_t) fWidth;
 		dh = (int32_t) fHeight;
 	}
-	if (sx < 0 || sy < 0 || (uint32_t) (sx + sw) > s->info.width || (uint32_t) (sy + sh) > s->info.height) {
+	if (!hktc_source_fits(sx, sy, sw, sh, s->info.width, s->info.height)) {
 		return;
 	}
 	/* the rows and columns named must be in the surface's memory, whatever stride and size it was made with */
-	if (!surfaceHolds(s, (uint32_t) (sy + sh), (uint32_t) (sx + sw))) {
+	if (!surfaceHolds(s, (uint64_t) sy + (uint32_t) sh, (uint64_t) sx + (uint32_t) sw)) {
 		return;
 	}
 	/*
@@ -1168,6 +2044,13 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 			fColumn[x] = (uint32_t) (sx + (int64_t) (x - px0) * sw / (px1 - px0));
 		}
 	}
+	job.output = fTargetActive ? fTargetStage : flipOutputBase();
+	job.staging = fTargetActive;
+	job.traceSurface = s;
+	job.traceLease = fActiveSourceLease;
+	job.traceSwap = fTraceSwap;
+	job.traceLayer = fTraceLayer;
+	job.traceSettling = fSettling;
 	job.pixels = s->pixels();
 	job.stride = s->info.bytesPerRow;
 	job.sx = sx;
@@ -1185,6 +2068,38 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	job.filter = filter;
 	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && px0 >= 0 && (uint32_t) px1 <= fPanelWidth;
 	job.scan = fSettling ? 0 : fBeamScan;
+	if (fRowsSingleLayer) {
+		struct hkdr_geom_key key = {};
+		key.pixel_format = s->info.pixelFormat;
+		key.stride = job.stride;
+		key.sx = sx; key.sy = sy; key.sw = sw; key.sh = sh;
+		key.px0 = px0; key.py0 = py0; key.px1 = px1; key.py1 = py1;
+		key.ry0 = job.ry0; key.ry1 = job.ry1;
+		key.filter = filter ? 1 : 0;
+		key.unscaled = job.unscaled ? 1 : 0;
+		bool dual = gFlipState.drawing_back;
+		uint32_t slot = dual ? gFlipState.pending_slot : 0;
+		int32_t evalY0 = job.ry0, evalY1 = job.ry1;
+		enum hkdr_action act = hkdr_evaluate(&gRowsState, job.pixels, &key, slot, dual,
+		    micros(mach_absolute_time()), &evalY0, &evalY1);
+		uint64_t now = mach_absolute_time(), elapsedNs = 0;
+		if (fRowsReportAt == 0) fRowsReportAt = now;
+		absolutetime_to_nanoseconds(now - fRowsReportAt, &elapsedNs);
+		if (elapsedNs >= 5ULL * NSEC_PER_SEC) {
+			uint64_t avg = gRowsState.frames ? (gRowsState.rows_drawn / gRowsState.frames) : 0;
+			IOLog("fbrows: frames=%llu skipped=%llu partial=%llu full=%llu hash_skipped=%llu avg_rows=%llu key_chg=%llu catchup=%llu span=%llu\n",
+			    gRowsState.frames, gRowsState.skipped, gRowsState.partial, gRowsState.full,
+			    gRowsState.hash_skipped, avg, gRowsState.key_changes, gRowsState.slot_catchups, gRowsState.full_span);
+			fRowsReportAt = now;
+		}
+		if (act == HKDR_SKIP) {
+			fRowsFrameSkipped = true;
+			return;
+		}
+		job.ry0 = evalY0;
+		job.ry1 = evalY1;
+	}
+	targetGeometry(s, &job, dx, dy, dw, dh);
 	if (fThreads <= 1 || fDiff || fHelpersStarted + 1 < fThreads) {
 		drawRows(&job, job.ry0, job.ry1, fBlendRow);
 		return;
@@ -1287,6 +2202,38 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
 
 		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
+		if (gPPDiag) {
+			struct minisurf_gpu_snapshot state;
+			MiniIOSurfaceGPUSnapshot(fSwapSurfaces[slot][layer], &state);
+			fSwapDrawn[slot][layer] = state.drawn;
+		}
+		if (fSwapSurfaces[slot][layer] != NULL && MiniDisplayTraceActive()) {
+			struct hkdt_record trace = {};
+			trace.type = HKDT_ENQUEUE;
+			trace.data.gpu.swap = swapWord(swap, SWAP_ID);
+			trace.data.gpu.layer = layer;
+			MiniIOSurfaceTrace(fSwapSurfaces[slot][layer], &trace);
+		}
+	}
+	if (MiniSurfaceLeaseEnabled()) {
+		bool ok = true;
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			MiniIOSurface *s = fSwapSurfaces[slot][layer];
+			if (swapWord(swap, SWAP_SURFACE(layer)) != 0 && (!s ||
+			    !MiniSurfaceLeaseAcquire(s, swapWord(swap, SWAP_ID), layer, &fSwapLease[slot][layer]))) ok = false;
+		}
+		if (!ok) {
+			for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+				MiniSurfaceLeaseRelease(&fSwapLease[slot][layer]);
+				if (fSwapSurfaces[slot][layer]) MiniIOSurfaceDrop(fSwapSurfaces[slot][layer]);
+				fSwapSurfaces[slot][layer] = NULL;
+			}
+			fStatLost++;
+			IOLockUnlock(fSwapLock);
+			static uint32_t refused;
+			if (refused++ < 8) IOLog("sourcelease: swap %u refused: no exact GPU-owned backing/fence lease\n", swapWord(swap, SWAP_ID));
+			return;
+		}
 	}
 	fSwapsWaiting++;
 	IOLockWakeup(fSwapLock, fSwap, true);
@@ -1308,6 +2255,8 @@ IOMobileFramebuffer::presenter(void)
 	uint64_t lastFrame = 0, settleTime;
 	unsigned fastFrames = 0;
 	uint32_t shownDrawn[SWAP_LAYERS] = { 0 };       /* what the GPU had last been asked to draw into the surfaces on the panel */
+	uint32_t queuedDrawn[SWAP_LAYERS] = { 0 };
+	struct minisurf_lease leases[SWAP_LAYERS] = {};
 
 	nanoseconds_to_absolutetime(SETTLE_MS * NSEC_PER_MSEC, &settleTime);
 
@@ -1342,8 +2291,18 @@ IOMobileFramebuffer::presenter(void)
 					}
 					if (reused) {
 						fStatSettleReused++;
+						for (unsigned layer = 0; MiniDisplayTraceActive() && layer < SWAP_LAYERS; layer++) {
+							if (surfaces[layer] != NULL) {
+								struct hkdt_record trace = {};
+								trace.type = HKDT_SETTLE_SKIP;
+								trace.data.gpu.swap = swapWord(swap, SWAP_ID);
+								trace.data.gpu.layer = layer;
+								trace.data.gpu.target = shownDrawn[layer];
+								MiniIOSurfaceTrace(surfaces[layer], &trace);
+							}
+						}
 					} else {
-						settle(swap, surfaces);
+						settle(swap, surfaces, shownDrawn);
 					}
 				}
 				for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
@@ -1367,6 +2326,13 @@ IOMobileFramebuffer::presenter(void)
 		IOLockLock(fSwapLock);
 		memcpy(swap, fSwap[fSwapFirst], SWAP_SIZE);
 		memcpy(surfaces, fSwapSurfaces[fSwapFirst], sizeof(surfaces));
+		if (MiniSurfaceLeaseEnabled()) {
+			memcpy(leases, fSwapLease[fSwapFirst], sizeof(leases));
+			bzero(fSwapLease[fSwapFirst], sizeof(leases)); /* move ownership to this presenter */
+		}
+		if (gPPDiag) {
+			memcpy(queuedDrawn, fSwapDrawn[fSwapFirst], sizeof(queuedDrawn));
+		}
 		IOLockUnlock(fSwapLock);
 		{
 			uint64_t now = mach_absolute_time();
@@ -1376,10 +2342,11 @@ IOMobileFramebuffer::presenter(void)
 			for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
 				shownDrawn[layer] = surfaces[layer] != NULL ? surfaces[layer]->drawn : 0;
 			}
-			show(swap, surfaces);
+			show(swap, surfaces, queuedDrawn, leases);
+			for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) MiniSurfaceLeaseRelease(&leases[layer]);
 			lastFrame = mach_absolute_time();
 		}
-		unsettled = gFilter == 2 && !fFilterFrame;
+		unsettled = gFilter == 2 && !fFilterFrame && (!MiniSurfaceLeaseEnabled() || fSourceFrameShown);
 		/*
 		 * The surfaces are let go of as soon as their pixels are in the panel's memory, not when the next frame comes:
 		 * held, they were in use to CoreAnimation, which had no surface to draw the next frame into while that one
@@ -1401,15 +2368,36 @@ IOMobileFramebuffer::presenter(void)
  * them, nothing else (no turn to wait for, no swap to hand on, nothing counted). Its surfaces were held since.
  */
 void
-IOMobileFramebuffer::settle(const uint8_t * swap, MiniIOSurface ** surfaces)
+IOMobileFramebuffer::settle(const uint8_t * swap, MiniIOSurface ** surfaces, const uint32_t *expectedDrawn)
 {
 	int32_t src[4], dst[4];
+	struct minisurf_lease leases[SWAP_LAYERS] = {};
 
 	if (!fGraphics) {
 		return;
 	}
+	if (MiniSurfaceLeaseEnabled()) {
+		bool ok = true;
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			if (surfaces[layer] && (!MiniSurfaceLeaseAcquire(surfaces[layer], swapWord(swap, SWAP_ID), layer, &leases[layer]) ||
+			    surfaces[layer]->drawn != expectedDrawn[layer] || !MiniSurfaceLeaseWait(&leases[layer], SWAP_GPU_MS))) ok = false;
+		}
+		if (!ok) {
+			for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) MiniSurfaceLeaseRelease(&leases[layer]);
+			fStatSettleReused++;
+			return;
+		}
+	}
 	fSettling = true;
+	fTraceSwap = swapWord(swap, SWAP_ID);
+	fRowsFrameSkipped = false;
+	fRowsSingleLayer = false;
+	if (gRows == 1) {
+		hkdr_invalidate_all(&gRowsState);
+	}
+	flipBegin();
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+		fTraceLayer = layer;
 		MiniIOSurface * s = surfaces[layer];
 
 		if (s == NULL || s->info.bytesPerElement != 4 || s->info.planeCount != 0) {
@@ -1417,24 +2405,335 @@ IOMobileFramebuffer::settle(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 		memcpy(src, swap + SWAP_SOURCE(layer), sizeof(src));
 		memcpy(dst, swap + SWAP_DEST(layer), sizeof(dst));
+		targetBegin();
+		fActiveSourceLease = MiniSurfaceLeaseEnabled() ? &leases[layer] : NULL;
 		drawLayer(s, src, dst);
+		fActiveSourceLease = NULL;
 	}
 	fSettling = false;
+	bool validTargetSource = true;
+	if (MiniSurfaceLeaseEnabled()) {
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			if (leases[layer].surface && !MiniSurfaceLeaseValidate(&leases[layer])) validTargetSource = false;
+			MiniSurfaceLeaseRelease(&leases[layer]);
+		}
+	}
+	targetCommit(validTargetSource); /* staging is CPU-private; source reads already finished under their leases */
+	flipCommit(validTargetSource);
 	fStatSettled++;
+}
+
+/* Linux v6.6 dpu_4_0_sdm845.h, dpu_hw_pingpong.c, dpu_hw_ctl.c and
+ * dpu_hw_interrupts.c. Offsets below are relative to MDP (MDSS + 0x1000).
+ * The ONLY MMIO accessor in these diagnostics is a volatile load. No IRQ ack.
+ * All four PPs are observed: CTL's LM0/1/2/5 map to PP0/1/2/3; a static route
+ * is only a candidate, not proof of a live transfer or of external TE edges. */
+static uint32_t
+ppDiagRead(vm_offset_t mdp, uint32_t offset)
+{
+	return *(volatile const uint32_t *)(mdp + offset);
+}
+
+void
+IOMobileFramebuffer::traceInit(void)
+{
+	if (!MiniDisplayTraceEnabled()) {
+		return;
+	}
+	uint32_t mb = gTraceMB >= 8 && gTraceMB <= 128 ? gTraceMB : 64;
+	uint64_t bytes = (uint64_t) mb << 20;
+	IOBufferMemoryDescriptor * memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+	    kIODirectionInOut | kIOMemoryPhysicallyContiguous, bytes, ~0ULL);
+	if (memory == NULL) {
+		IOLog("fbtrace: allocation failed; no binary timeline (not a pass)\n");
+		return;
+	}
+	/* Retained for this boot, like loader_recording; the loader needs it after XNU returns. */
+	struct hkdt_header * h = (struct hkdt_header *) memory->getBytesNoCopy();
+	IOByteCount contiguous = 0;
+	uint64_t physical = memory->getPhysicalSegment(0, &contiguous);
+	if (h == NULL || physical == 0 || contiguous < bytes) {
+		memory->release();
+		IOLog("fbtrace: allocation is not a contiguous transport; disabled\n");
+		return;
+	}
+	bzero(h, bytes);
+	h->magic = HKDT_MAGIC;
+	h->version = 1;
+	h->header_bytes = HKDT_HEADER_BYTES;
+	h->record_bytes = HKDT_RECORD_BYTES;
+	h->capacity = (uint32_t) ((bytes - HKDT_HEADER_BYTES) / HKDT_RECORD_BYTES);
+	h->buffer_bytes = bytes;
+	h->cpu_fb_pa = vinfo.v_physaddr;
+	h->width = fPanelWidth;
+	h->height = fPanelHeight;
+	h->row_bytes = fRowBytes;
+	h->sample_us = gTraceUS >= 1000 && gTraceUS <= 100000 ? gTraceUS : 1000;
+	loader_display_trace[0] = physical;
+	loader_display_trace[1] = bytes;
+	loader_display_trace[2] = (uint64_t) (uintptr_t) h;
+	__atomic_store_n(&gDisplayTrace, h, __ATOMIC_RELEASE);
+	thread_t thread;
+	if (kernel_thread_start(traceSamplerMain, this, &thread) != KERN_SUCCESS) {
+		displayTraceFreeze(HKDT_EARLY_RETURN);
+		IOLog("fbtrace: sampler thread failed; timeline unavailable\n");
+		return;
+	}
+	thread_set_thread_name(thread, "display: read-only observations");
+	thread_deallocate(thread);
+	IOLog("fbtrace: %u MiB, %u records, %u us poll, boot framebuffer PA=%#llx; no wrap, no IRQ ack\n",
+	    mb, h->capacity, h->sample_us, h->cpu_fb_pa);
+}
+
+void
+IOMobileFramebuffer::traceStart(void)
+{
+	struct hkdt_header * h = __atomic_load_n(&gDisplayTrace, __ATOMIC_ACQUIRE);
+	if (h == NULL || __atomic_load_n(&h->state, __ATOMIC_ACQUIRE) != 0) {
+		return;
+	}
+	/* SDM845 DT DSI0=0xae94000. Linux v6.6 dsi_cfg.h: DSI_6G_REG_SHIFT=4.
+	 * STATUS0 0x004 and INTR_CTRL 0x10c are relative to that shifted base!
+	 * Verify 6G v2.2.1 before sampling; do not enable clocks or reset anything. */
+	fTraceDSI = ml_io_map(0x0ae94000UL, 0x4000);
+	if (fTraceDSI != 0) {
+		fTraceDSIMajor = ppDiagRead(fTraceDSI, 4 + 0x1f0) >> 24;
+		fTraceDSIMinor = ppDiagRead(fTraceDSI, 0);
+		fTraceDSIValid = fTraceDSIMajor == 3 && fTraceDSIMinor == 0x20020001;
+	}
+	IOLog("fbtrace: DSI0 major=%u minor=0x%x status sampling=%u; unknown version stays unread\n",
+	    fTraceDSIMajor, fTraceDSIMinor, fTraceDSIValid);
+	h->begin_us = micros(mach_absolute_time());
+	/* Publishes fPPDiagMap and the DSI mapping/version to the sampler. */
+	__atomic_store_n(&h->state, 1, __ATOMIC_RELEASE);
+	traceHardware(HKDT_START);
+}
+
+void
+IOMobileFramebuffer::traceHardware(uint32_t type)
+{
+	if (!MiniDisplayTraceActive()) {
+		return;
+	}
+	struct hkdt_record r = {};
+	r.type = type;
+	r.begin_us = micros(mach_absolute_time());
+	__asm__ volatile ("dsb sy" ::: "memory"); /* bound diagnostic MMIO reads, not a rendering/cache policy change */
+	struct hkdt_hw_data * d = &r.data.hw;
+	d->cpu_fb_pa = vinfo.v_physaddr;
+	d->ctl_top = ppDiagRead(fPPDiagMap, 0x1014);
+	d->lm_route = ppDiagRead(fPPDiagMap, 0x1000);
+	/* Only the already-observed legacy CTL0/LM0/VIG0 route. Unknown routing is NOT inferred. */
+	if (d->ctl_top == 0x20020 && d->lm_route == 0x1000005 &&
+	    ppDiagRead(fPPDiagMap, 0x1040) == 0 && ppDiagRead(fPPDiagMap, 0x1070) == 0 &&
+	    ppDiagRead(fPPDiagMap, 0x10a0) == 0) {
+		d->valid |= HKDT_HW_ROUTE_VALID;
+		d->sspp_address = ppDiagRead(fPPDiagMap, 0x4000 + 0x14);
+		d->sspp_stride = ppDiagRead(fPPDiagMap, 0x4000 + 0x24);
+		d->sspp_format = ppDiagRead(fPPDiagMap, 0x4000 + 0x30);
+		d->sspp_op = ppDiagRead(fPPDiagMap, 0x4000 + 0x38);
+	}
+	d->pp_rd = ppDiagRead(fPPDiagMap, 0x70014);
+	d->pp_wr = ppDiagRead(fPPDiagMap, 0x7002c);
+	d->pp_tear = ppDiagRead(fPPDiagMap, 0x70000);
+	d->pp_sync = ppDiagRead(fPPDiagMap, 0x70004);
+	d->pp_autorefresh = ppDiagRead(fPPDiagMap, 0x70030);
+	d->irq = ppDiagRead(fPPDiagMap, 0x14);
+	d->irq2 = ppDiagRead(fPPDiagMap, 0xc);
+	d->irq_enable = ppDiagRead(fPPDiagMap, 0x10);
+	d->irq_enable2 = ppDiagRead(fPPDiagMap, 8);
+	d->ctl_start = ppDiagRead(fPPDiagMap, 0x101c);
+	d->dsi_major = fTraceDSIMajor;
+	d->dsi_minor = fTraceDSIMinor;
+	if (fTraceDSIValid) {
+		d->valid |= HKDT_HW_DSI_VALID;
+		d->dsi_status = ppDiagRead(fTraceDSI, 4 + 0x004);
+		d->dsi_irq = ppDiagRead(fTraceDSI, 4 + 0x10c);
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	r.end_us = micros(mach_absolute_time());
+	MiniDisplayTraceAppend(&r);
+}
+
+void
+IOMobileFramebuffer::traceSamplerMain(void * self, wait_result_t result __unused)
+{
+	IOMobileFramebuffer * fb = (IOMobileFramebuffer *) self;
+	struct hkdt_header * h = __atomic_load_n(&gDisplayTrace, __ATOMIC_ACQUIRE);
+	uint32_t seconds = gPPSeconds >= 1 && gPPSeconds <= 600 ? gPPSeconds : 300;
+	while (__atomic_load_n(&h->state, __ATOMIC_ACQUIRE) != 2) {
+		if (micros(mach_absolute_time() - fb->fPPDiagEpoch) >= ((uint64_t) gPPStart + seconds) * 1000000) {
+			fb->traceHardware(HKDT_END);
+			displayTraceFreeze(0);
+			break;
+		}
+		if (MiniDisplayTraceActive()) {
+			fb->traceHardware(HKDT_HW);
+			struct hkdt_record progress = {};
+			progress.type = HKDT_GPU_PROGRESS;
+			MiniIOSurfaceTrace(NULL, &progress);
+		}
+		uint64_t deadline;
+		clock_interval_to_deadline(h->sample_us, NSEC_PER_USEC, &deadline);
+		clock_delay_until(deadline); /* diagnostic sampling only; never in the display/GPU scheduling path */
+	}
+}
+
+bool
+IOMobileFramebuffer::ppDiagActive(void)
+{
+	if (gPPDiag != 1 || !fGraphics || fPPDiagStopped) {
+		return false;
+	}
+	uint64_t elapsed = micros(mach_absolute_time() - fPPDiagEpoch) / 1000000;
+	uint32_t seconds = gPPSeconds >= 1 && gPPSeconds <= 600 ? gPPSeconds : 300;
+	if (elapsed < gPPStart) {
+		return false;
+	}
+	if (elapsed >= (uint64_t) gPPStart + seconds) {
+		fPPDiagStopped = true;
+		if (fPPDiagMap != 0) {
+			ppDiagConfig();
+			traceHardware(HKDT_END);
+		}
+		displayTraceFreeze(0);
+		MiniSurfaceLeaseReport();
+		IOLog("fbdiag: end frames=%u timeout_layers=%u changed_layers=%u pending_layers=%u anomaly_logs=%u\n",
+		    fPPDiagFrames, fPPDiagTimeouts, fPPDiagChanged, fPPDiagPending, fPPDiagAnomalyLogs);
+		return false;
+	}
+	if (!fPPDiagTried) {
+		char version[128] = "";
+		fPPDiagTried = true;
+		if (!PE_parse_boot_argn("hakios_kver", version, sizeof(version)) ||
+		    strnstr(version, "-sdm845-", sizeof(version)) == NULL) {
+			IOLog("fbdiag: refused: only SDM845 catalogue is supported; no MMIO read\n");
+			return false;
+		}
+		vm_offset_t mapped = ml_io_map(0x0ae00000UL, 0x80000);
+		if (mapped == 0) {
+			IOLog("fbdiag: refused: MDP mapping failed\n");
+			return false;
+		}
+		fPPDiagMap = mapped + 0x1000;
+		IOLog("fbdiag: begin t=%llu window=%u every=%u panel=%ux%u stride=%u threads=%u beam=%u; "
+		    "single boot framebuffer; CPU copy is NOT kickoff/tx-done; IRQs sticky, snapshots non-atomic\n",
+		    micros(mach_absolute_time()), seconds, gPPEvery, fPanelWidth, fPanelHeight, fRowBytes, fThreads, fBeamIntf != 0);
+		ppDiagConfig();
+		traceStart();
+	}
+	return fPPDiagMap != 0;
+}
+
+/* Repeat configuration near the observations and at the end: the loader's live
+ * log on fajita does not expose this IOLog ring, and the one-shot initial dump
+ * was overwritten before the first diagnostic kernel returned (215449-run.log).
+ * This changes log retention only, never TE or presentation scheduling. */
+void
+IOMobileFramebuffer::ppDiagConfig(void)
+{
+	IOLog("fbdiag: config_at t=%llu n=%u\n", micros(mach_absolute_time()), fPPDiagFrames);
+	for (unsigned ctl = 0; ctl < 5; ctl++) {
+		uint32_t base = 0x1000 + ctl * 0x200;
+		uint32_t top = ppDiagRead(fPPDiagMap, base + 0x14);
+		IOLog("fbdiag: ctl=%u top=0x%x intf_code=%u cmd=%u start=0x%x flush=0x%x\n",
+		    ctl, top, (top >> 4) & 15, (top >> 17) & 1,
+		    ppDiagRead(fPPDiagMap, base + 0x1c), ppDiagRead(fPPDiagMap, base + 0x18));
+		for (unsigned pp = 0; pp < 4; pp++) {
+			unsigned lm = pp == 3 ? 5 : pp;
+			IOLog("fbdiag: route ctl=%u lm=%u candidate_pp=%u layer=0x%x ext=0x%x ext2=0x%x ext3=0x%x\n",
+			    ctl, lm, pp, ppDiagRead(fPPDiagMap, base + (lm == 5 ? 0x24 : lm * 4)),
+			    ppDiagRead(fPPDiagMap, base + 0x40 + lm * 4),
+			    ppDiagRead(fPPDiagMap, base + 0x70 + lm * 4),
+			    ppDiagRead(fPPDiagMap, base + 0xa0 + lm * 4));
+		}
+	}
+	for (unsigned pp = 0; pp < 4; pp++) {
+		uint32_t base = 0x70000 + pp * 0x800;
+		uint32_t sync = ppDiagRead(fPPDiagMap, base + 4);
+		IOLog("fbdiag: config pp=%u phys=0x%x tear=0x%x sync=0x%x counter=%u ext_te=%u height=0x%x "
+		    "init=0x%x threshold=0x%x start=0x%x rd_irq_cfg=0x%x wr_count_cfg=0x%x autorefresh=0x%x\n",
+		    pp, 0x0ae01000u + base, ppDiagRead(fPPDiagMap, base), sync, (sync >> 19) & 1, (sync >> 20) & 1,
+		    ppDiagRead(fPPDiagMap, base + 8), ppDiagRead(fPPDiagMap, base + 0x10),
+		    ppDiagRead(fPPDiagMap, base + 0x18), ppDiagRead(fPPDiagMap, base + 0x1c),
+		    ppDiagRead(fPPDiagMap, base + 0x20), ppDiagRead(fPPDiagMap, base + 0xc),
+		    ppDiagRead(fPPDiagMap, base + 0x30));
+	}
+}
+
+void
+IOMobileFramebuffer::ppDiagSample(struct fb_pp_sample * s)
+{
+	s->begin = micros(mach_absolute_time());
+	s->irq = ppDiagRead(fPPDiagMap, 0x14);
+	s->irq2 = ppDiagRead(fPPDiagMap, 0xc);
+	s->enable = ppDiagRead(fPPDiagMap, 0x10);
+	s->enable2 = ppDiagRead(fPPDiagMap, 8);
+	for (unsigned ctl = 0; ctl < 5; ctl++) {
+		s->ctlStart[ctl] = ppDiagRead(fPPDiagMap, 0x1000 + ctl * 0x200 + 0x1c);
+	}
+	for (unsigned pp = 0; pp < 4; pp++) {
+		s->count[pp] = ppDiagRead(fPPDiagMap, 0x70000 + pp * 0x800 + 0x14);
+		s->line[pp] = ppDiagRead(fPPDiagMap, 0x70000 + pp * 0x800 + 0x2c);
+	}
+	s->end = micros(mach_absolute_time());
+}
+
+void
+IOMobileFramebuffer::ppDiagPrint(uint32_t swapID, const char * phase, const struct fb_pp_sample * s)
+{
+	IOLog("fbdiag: sample swap=%u phase=%s t=%llu end=%llu irq=0x%x irq2=0x%x en=0x%x en2=0x%x "
+	    "ctl_start=%x,%x,%x,%x,%x kickoff_latched=0x%x\n", swapID, phase, s->begin, s->end,
+	    s->irq, s->irq2, s->enable, s->enable2, s->ctlStart[0], s->ctlStart[1], s->ctlStart[2],
+	    s->ctlStart[3], s->ctlStart[4], (s->irq2 >> 9) & 31);
+	for (unsigned pp = 0; pp < 4; pp++) {
+		IOLog("fbdiag: pp swap=%u phase=%s pp=%u raw=0x%x rd_frame=%u rd_line=%u wr_line=%u "
+		    "done_latched=%u rd_latched=%u\n", swapID, phase, pp, s->count[pp], s->count[pp] >> 16,
+		    s->count[pp] & 0xffff, s->line[pp] & 0xffff, (s->irq >> (8 + pp)) & 1, (s->irq >> (12 + pp)) & 1);
+	}
 }
 
 /* A swap's surfaces onto the panel, once the GPU is done with them. */
 void
-IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces, const uint32_t * queuedDrawn, struct minisurf_lease *leases)
 {
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
 	uint64_t began = mach_absolute_time(), nanos, ready, shown, drawn;
 	uint32_t layers = 0;
 	MiniIOSurface * recorded = NULL;
 	bool report;
+	fTraceSwap = swapWord(swap, SWAP_ID);
+	bool diag = ppDiagActive();
+	struct fb_pp_sample copyBegin = {}, copyEnd = {};
+	struct minisurf_gpu_snapshot waitState[SWAP_LAYERS] = {}, copyState[SWAP_LAYERS] = {}, endState[SWAP_LAYERS] = {};
+	uint32_t timeoutMask = 0;
+	uint64_t waitAt = 0, copyAt = 0;
 
-	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
+	if (diag) {
+		waitAt = micros(mach_absolute_time());
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			MiniIOSurfaceGPUSnapshot(surfaces[layer], &waitState[layer]);
+		}
+	}
+	fSourceFrameShown = false;
+	if (MiniSurfaceLeaseEnabled()) {
+		bool valid = true;
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			if (surfaces[layer] && !MiniSurfaceLeaseWait(&leases[layer], SWAP_GPU_MS)) valid = false;
+		}
+		if (!valid) {
+			/* Do not show an unfinished/invalid generation. Caller releases every moved lease. */
+			IOLockLock(fSwapLock);
+			fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
+			fSwapsWaiting--; fStatLost++;
+			IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
+			IOLockUnlock(fSwapLock);
+			return;
+		}
+	}
+	for (unsigned layer = 0; !MiniSurfaceLeaseEnabled() && layer < SWAP_LAYERS; layer++) {
+		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS, swapWord(swap, SWAP_ID), layer)) {
+			timeoutMask |= 1u << layer;
 			IOLog("MiniIOMobileFramebuffer: swap %u: the GPU is not done with surface %u after %u ms; shown as it is\n",
 			    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
 		}
@@ -1469,6 +2768,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			began = mach_absolute_time();
 		}
 	}
+	bool sourceValid = true;
+	if (MiniSurfaceLeaseEnabled()) {
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			if (surfaces[layer] && !MiniSurfaceLeaseValidate(&leases[layer])) sourceValid = false;
+		}
+	}
 	shown = began;
 	/* its turn has come: the swap after it may be handed over */
 	IOLockLock(fSwapLock);
@@ -1476,6 +2781,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	fSwapsWaiting--;
 	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
 	IOLockUnlock(fSwapLock);
+	if (!sourceValid) { fStatLost++; return; }
 	IOLockLock(fLock);
 	if (fLastFrame != 0) {
 		absolutetime_to_nanoseconds(began - fLastFrame, &nanos);
@@ -1494,7 +2800,33 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    swapWord(swap, SWAP_ID), fSwapsShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)),
 		    swapWord(swap, SWAP_SURFACE(2)), swapWord(swap, SWAP_SURFACE(3)), set, swapWord(swap, SWAP_LAYERS_CLEARED));
 	}
+	if (diag) {
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			MiniIOSurfaceGPUSnapshot(surfaces[layer], &copyState[layer]);
+		}
+		ppDiagSample(&copyBegin);
+		copyAt = micros(mach_absolute_time());
+	}
+	flipBegin();
+	fRowsFrameSkipped = false;
+	{
+		unsigned activeDrawLayers = 0;
+		bool hasClear = false;
+		for (unsigned l = 0; l < SWAP_LAYERS; l++) {
+			uint32_t lsid = swapWord(swap, SWAP_SURFACE(l));
+			if (lsid == 0) {
+				if (l == 0 && (set & 1) && fGraphics) hasClear = true;
+			} else if (surfaces[l] != NULL && surfaces[l]->info.bytesPerElement == 4 && surfaces[l]->info.planeCount == 0) {
+				activeDrawLayers++;
+			}
+		}
+		fRowsSingleLayer = (gRows == 1 && !fTargetActive && !fDiff && !hasClear && activeDrawLayers == 1);
+		if (gRows == 1 && !fRowsSingleLayer) {
+			hkdr_invalidate_all(&gRowsState);
+		}
+	}
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+		fTraceLayer = layer;
 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
 		int32_t src[4], dst[4];
 		MiniIOSurface * s;
@@ -1510,9 +2842,24 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		if (sid == 0) {
 			/* the bottom layer taken away: nothing is shown, the screen is black */
 			if (layer == 0 && (set & 1) && fGraphics) {
+				targetBegin();
+				uint8_t *clearTarget = fTargetActive ? fTargetStage : flipOutputBase();
+				if (fTargetActive) fTargetReason |= HKDT_TGT_CLEAR;
+				struct hkdt_record trace = {};
+				trace.type = HKDT_CLEAR_BEGIN;
+				trace.flags = fTargetActive ? HKDT_STAGING_COPY : 0;
+				trace.data.gpu.swap = swapWord(swap, SWAP_ID);
+				trace.data.gpu.target = __atomic_add_fetch(&gTraceCopySerial, 1, __ATOMIC_RELAXED);
+				trace.data.gpu.destination_va = (uint64_t) (uintptr_t) clearTarget;
+				trace.data.gpu.aux[1] = fPanelHeight;
+				trace.data.gpu.aux[3] = fRowBytes;
+				MiniDisplayTraceAppend(&trace);
 				for (uint32_t y = 0; y < fPanelHeight; y++) {
-					bzero(fBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4);
+					bzero(clearTarget + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4);
 				}
+				trace.type = HKDT_CLEAR_END;
+				trace.begin_us = trace.end_us = 0;
+				MiniDisplayTraceAppend(&trace);
 			}
 			continue;
 		}
@@ -1536,7 +2883,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 				fGraphics = true;
 				PE_initialize_console(NULL, kPEGraphicsMode);
 			}
+			targetBegin();
+			fActiveSourceLease = MiniSurfaceLeaseEnabled() ? &leases[layer] : NULL;
 			drawLayer(s, src, dst);
+			fActiveSourceLease = NULL;
 			if (layer == 0) {
 				recorded = s;   /* (recorded once the frame is in the panel's memory: see below) */
 				gShownSurface = sid;
@@ -1544,6 +2894,65 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 	}
 	drawn = mach_absolute_time();
+	fSourceFrameShown = true;
+	if (MiniSurfaceLeaseEnabled()) {
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			if (surfaces[layer] && !MiniSurfaceLeaseValidate(&leases[layer])) fSourceFrameShown = false;
+		}
+	}
+	if (fTargetActive) {
+		targetCommit(fSourceFrameShown);
+		drawn = mach_absolute_time();
+	}
+	flipCommit(fSourceFrameShown && !fRowsFrameSkipped);
+	fRowsSingleLayer = false;
+	if (diag) {
+		ppDiagSample(&copyEnd);
+		bool anomaly = timeoutMask != 0;
+		uint32_t changedMask = 0, pendingMask = 0;
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			MiniIOSurfaceGPUSnapshot(surfaces[layer], &endState[layer]);
+			if (surfaces[layer] == NULL) {
+				continue;
+			}
+			const struct minisurf_gpu_snapshot * a = &copyState[layer], * b = &endState[layer];
+			bool changed = queuedDrawn[layer] != waitState[layer].drawn || waitState[layer].drawn != a->drawn || a->drawn != b->drawn;
+			bool pending = a->ready && a->drawn != 0 && (int32_t) (a->completed - a->drawn) < 0;
+			changedMask |= changed ? 1u << layer : 0;
+			pendingMask |= pending ? 1u << layer : 0;
+			fPPDiagChanged += changed;
+			fPPDiagPending += pending;
+			fPPDiagTimeouts += (timeoutMask >> layer) & 1;
+			anomaly |= changed || pending || a->faults != b->faults;
+		}
+		uint32_t every = gPPEvery >= 1 && gPPEvery <= 600 ? gPPEvery : 60;
+		bool extra = anomaly && fPPDiagAnomalyLogs < 16;
+		if (fPPDiagFrames++ < 8 || fPPDiagFrames % every == 0 || extra) {
+			fPPDiagAnomalyLogs += extra;
+			uint32_t id = swapWord(swap, SWAP_ID);
+			IOLog("fbdiag: frame swap=%u n=%u wait_t=%llu ready=%llu copy_t=%llu cpu_done=%llu "
+			    "timeout_mask=0x%x changed_mask=0x%x pending_mask=0x%x totals=%u,%u,%u\n",
+			    id, fPPDiagFrames, waitAt, micros(ready), copyAt, micros(drawn), timeoutMask, changedMask, pendingMask,
+			    fPPDiagTimeouts, fPPDiagChanged, fPPDiagPending);
+			for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+				if (surfaces[layer] == NULL) {
+					continue;
+				}
+				const struct minisurf_gpu_snapshot * w = &waitState[layer], * a = &copyState[layer], * b = &endState[layer];
+				IOLog("fbdiag: surface swap=%u layer=%u sid=%u stride=%u queued=%u wait=%u,%u,%u,%u,%u "
+				    "copy=%u,%u,%u,%u,%u end=%u,%u,%u,%u,%u\n", id, layer, surfaces[layer]->sid,
+				    surfaces[layer]->info.bytesPerRow, queuedDrawn[layer],
+				    w->drawn, w->submitted, w->completed, w->faults, w->ready,
+				    a->drawn, a->submitted, a->completed, a->faults, a->ready,
+				    b->drawn, b->submitted, b->completed, b->faults, b->ready);
+			}
+			ppDiagPrint(id, "copy_begin", &copyBegin);
+			ppDiagPrint(id, "cpu_done", &copyEnd);
+		}
+		if (fPPDiagFrames % 300 == 0) {
+			ppDiagConfig();
+		}
+	}
 	if (recorded != NULL) {
 		record(recorded);
 	}
@@ -1569,6 +2978,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	if (nanos >= 5 * NSEC_PER_SEC) {
 		uint64_t drawing, waiting, beat;
 		unsigned different;
+		MiniSurfaceLeaseReport(); /* lifetime balance over time; queued/in-flight leases remain counted */
 
 		absolutetime_to_nanoseconds(fStatDrawing, &drawing);
 		absolutetime_to_nanoseconds(fStatWaiting, &waiting);
@@ -1779,6 +3189,9 @@ IOMobileFramebufferUserClient::vsync(void)
 		fVSyncRunning = false;
 	} else {
 		fVSyncCount++;
+		if (gDcs == 3 && !gDcsBacklightPublished && fVSyncCount >= 60) {
+			dcsMaybePublishBacklight(fVSyncCount);
+		}
 		setAsyncReference64(ref, fPorts[kFBNotifyVSync], fCallbacks[kFBNotifyVSync], fRefcons[kFBNotifyVSync], fTask);
 		args[0] = (uint32_t) now;
 		args[1] = now >> 32;
@@ -1934,6 +3347,14 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		args->scalarOutputCount = 1;
 		return kIOReturnSuccess;
 
+	case 67: /* SPLCGetBrightness (pixel3-ios 0150) */
+		if (gDcs >= 2 && gDcsState.enabled && args->scalarOutputCount >= 1) {
+			out[0] = gDcsState.current_level;
+			args->scalarOutputCount = 1;
+			return kIOReturnSuccess;
+		}
+		break;
+
 	default:
 		break;
 	}
@@ -2037,6 +3458,22 @@ publishAccelerator(IOService * provider)
  * A picture from inside the kernel (the GPU driver's first ones): rows of 32-bit pixels, put at
  * the top left corner of the panel as they are and cut to its size.
  */
+static void
+targetExternalEvent(uint32_t type, uint64_t id, uint32_t columns, uint32_t rows)
+{
+	struct hkdt_record r = {};
+	r.type = type;
+	struct hkdt_target_data *d = &r.data.target_copy;
+	d->present_id = id; d->buffer_pa = vinfo.v_physaddr;
+	d->x1 = columns; d->y1 = rows; d->stride = vinfo.v_rowbytes;
+	d->row_bytes = columns * 4; d->rows = rows;
+	d->copied_bytes = (uint64_t)d->row_bytes * rows;
+	d->span_bytes = rows ? (uint64_t)(rows-1)*d->stride+d->row_bytes : 0;
+	d->reason = HKDT_TGT_EXTERNAL;
+	d->external_epoch = __atomic_load_n(&gTargetExternalEpoch, __ATOMIC_ACQUIRE);
+	MiniDisplayTraceAppend(&r);
+}
+
 extern "C" void
 MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t height, uint32_t rowBytes)
 {
@@ -2046,10 +3483,30 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
 	if (vinfo.v_baseaddr == 0 || vinfo.v_depth != 32) {
 		return;
 	}
+	__atomic_fetch_add(&gTargetExternalWriters, 1, __ATOMIC_ACQ_REL);
+	__atomic_fetch_add(&gTargetExternalEpoch, 1, __ATOMIC_ACQ_REL);
+	uint64_t targetID = __atomic_add_fetch(&gTargetPresentSerial, 1, __ATOMIC_RELAXED);
+	targetExternalEvent(HKDT_TARGET_EXTERNAL_BEGIN, targetID, columns, rows);
+	struct hkdt_record trace = {};
+	trace.type = HKDT_COPY_BEGIN;
+	trace.flags = HKDT_SOURCE_UNTRACKED;
+	trace.data.gpu.target = __atomic_add_fetch(&gTraceCopySerial, 1, __ATOMIC_RELAXED);
+	trace.data.gpu.source_va = (uint64_t) (uintptr_t) pixels;
+	trace.data.gpu.destination_va = vinfo.v_baseaddr;
+	trace.data.gpu.aux[1] = rows;
+	trace.data.gpu.aux[2] = rowBytes;
+	trace.data.gpu.aux[3] = vinfo.v_rowbytes;
+	MiniDisplayTraceAppend(&trace);
 	for (uint32_t y = 0; y < rows; y++) {
 		memcpy((void *) (vinfo.v_baseaddr + (size_t) y * vinfo.v_rowbytes), pixels + (size_t) y * rowBytes,
 		    (size_t) columns * 4);
 	}
+	trace.type = HKDT_COPY_END;
+	trace.begin_us = trace.end_us = 0;
+	MiniDisplayTraceAppend(&trace);
+	__atomic_fetch_add(&gTargetExternalEpoch, 1, __ATOMIC_ACQ_REL);
+	__atomic_fetch_sub(&gTargetExternalWriters, 1, __ATOMIC_ACQ_REL);
+	targetExternalEvent(HKDT_TARGET_EXTERNAL_END, targetID, columns, rows);
 }
 
 void

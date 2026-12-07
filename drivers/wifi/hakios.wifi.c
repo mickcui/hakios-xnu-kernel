@@ -4332,6 +4332,9 @@ hakios_wifi_init(void)
 	 */
 	if (PE_state.video.v_baseAddr == 0x9d400000UL) {
 		printf("wifi: fajita: the WCN6750 driver is not for this phone; its WCN3990 is hakios.wcn3990.c's (mi8rp_*)\n");
+		if (PE_parse_boot_argn("wifi_station", &back, sizeof(back)) && back != 0) {
+			hakios_lx_net_early();
+		}
 		return;
 	}
 	if (pe_arm_get_soc_base_phys() != HAKIOS_SOC_BASE) {

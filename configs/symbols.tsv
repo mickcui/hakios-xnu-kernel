@@ -50,53 +50,74 @@ APFS_WRITE_LEN	arg	apfs_write_len	Storage and APFS	k	hakios.apfs_check.c	how man
 APFS_WRITE_PATH	arg	apfs_write_path	Storage and APFS	k	hakios.apfs_check.c	the file in it, by path from the volume's root
 APPLOG	arg	applog	CPU, memory and boot	k	(patch)	
 APPLOG_NAME	arg	applog_name	CPU, memory and boot	k	(patch)	
+AUDIO_ADSP_ISOLATED	arg	audio_adsp_isolated	Audio and battery	k	hakios.adsp_sdm845.c	
+AUDIO_ADSP_XO_SKIP	arg	audio_adsp_xo_skip	Audio and battery	k	hakios.adsp_sdm845.c	
 AUTOUNLOCK	arg	autounlock	User space	u	inject_sb.c	
-BATTERY	arg	battery	Audio and battery	kl	hakios.adsp.c,hakios.battery.c,loader.c	
-BATTERY_BQ	arg	battery_bq	Audio and battery	k	hakios.battery.c	a device-local BQ274xx backend, not Qualcomm's firmware cache
+BATTERY	arg	battery	Audio and battery	kl	hakios.adsp.c,hakios.battery.c,hakios.bq27441.c,loader.c	
+BATTERY_BQ	arg	battery_bq	Audio and battery	k	hakios.battery.c,hakios.bq27441.c	a device-local BQ274xx backend, not Qualcomm's firmware cache
 BATTMGR	arg	battmgr	Audio and battery	k	hakios.adsp.c	every property once, for the log (which number is which on this phone's firmware)
-BT	arg	bt	User space	k	hakios.bt.c	
-BT_AGAIN	arg	bt_again	User space	k	hakios.bt.c	the second look this many seconds later (0: no second look; 30)
+BT	arg	bt	Bluetooth	k	hakios.bt.c,hakios.bt_fajita.c	
+BT_AGAIN	arg	bt_again	Bluetooth	k	hakios.bt.c,hakios.bt_fajita.c	the second look this many seconds later (0: no second look; 30)
 BUTTONS	arg	buttons	Touch and buttons	k	hakios.buttons.c	
 BUTTONS_STEPS	arg	buttons_steps	Touch and buttons	k	hakios.buttons.c	
 CA_METALLIB	arg	ca_metallib	User space	u	inject.c	
 CA_PROF	arg	ca_prof	User space	u	HakiosMetalCA.m	
 CA_VBL	arg	ca_vbl	User space	u	inject.c	CoreAnimation's frame clock from the display driver's refresh notifications
 CAENV	arg	caenv	User space	u	inject.c,inject_sb.c	CoreAnimation's switches here as in the window server (inject.c), set before QuartzCore reads them
-CAM_AFTER	arg	cam_after	Cameras	k	hakios.camera.c	
-CAM_FAKE	arg	cam_fake	Cameras	k	hakios.camera.c	
+CAM_AFTER	arg	cam_after	Cameras	k	hakios.camera.c,hakios.camera_imx371_hw.c,hakios.camera_sdm845.c	
+CAM_BASELINE	arg	cam_baseline	User space	k	hakios.camera_imx371_hw.c	
+CAM_FAKE	arg	cam_fake	Cameras	k	hakios.camera.c,hakios.camera_imx371_hw.c,hakios.camera_imx371_xnu.c,hakios.camera_sdm845.c	
 CAM_FAKE_FPS	arg	cam_fake_fps	Cameras	k	hakios.camera.c	
 CAM_FRAMES	arg	cam_frames	Cameras	k	hakios.camera.c	
 CAM_GAIN	arg	cam_gain	Cameras	k	hakios.camera.c	
-CAM_KEEP_MB	arg	cam_keep_mb	Cameras	k	hakios.camera.c	
+CAM_ISOLATED	arg	cam_isolated	User space	k	hakios.camera_imx371_hw.c	
+CAM_KEEP_MB	arg	cam_keep_mb	Cameras	k	hakios.camera.c,hakios.camera_imx371_hw.c	
 CAM_MODE	arg	cam_mode	Cameras	k	hakios.camera.c	
 CAM_PATTERN	arg	cam_pattern	Cameras	k	hakios.camera.c	
-CAM_SENSOR	arg	cam_sensor	Cameras	k	hakios.camera.c	
+CAM_POWER	arg	cam_power	User space	k	hakios.camera_imx371_hw.c,hakios.camera_imx371_xnu.c	
+CAM_RAW	arg	cam_raw	User space	k	hakios.camera_imx371_hw.c,hakios.camera_imx371_xnu.c	
+CAM_SENSOR	arg	cam_sensor	Cameras	k	hakios.camera.c,hakios.camera_imx371_hw.c	
 CAM_SETTLE	arg	cam_settle	Cameras	k	hakios.camera.c	
 CAM_SHUTTER	arg	cam_shutter	Cameras	k	hakios.camera.c	
 CAM_VBLANK	arg	cam_vblank	Cameras	k	hakios.camera.c	
 CC_FADE	arg	cc_fade	User space	u	inject_sb.c	
 CPULOAD	arg	cpuload	CPU, memory and boot	k	hakios.cpufreq.c	every MS milliseconds, how busy each of our cores was meanwhile, in percent, to the loader's log (tools/frames.py shows it per gesture)
 CPUMASK	arg	cpumask	Loader	l	loader.c	
-DDR	arg	ddr	CPU, memory and boot	k	hakios.cpufreq.c	the memory's bus clock managers ("BCM") in the command database the boot loader left, with what is needed to vote for bandwidth on them -- only read
+DDR	arg	ddr	Audio and battery	k	hakios.adsp_sdm845.c,hakios.camera_imx371_hw.c,hakios.cpufreq.c	the memory's bus clock managers ("BCM") in the command database the boot loader left, with what is needed to vote for bandwidth on them -- only read
 DDR_REST	arg	ddr_rest	CPU, memory and boot	k	hakios.cpufreq.c	
 DDR_VOTE	arg	ddr_vote	CPU, memory and boot	k	hakios.cpufreq.c	
 DISPLAY_PROBE	arg	display_probe	GPU and display	k	hakios.adreno.c	before any step: read what the firmware left the display controller doing (display_probe() below; two clocks are turned on, nothing else written)
+DSIBL	arg	dsibl	User space	u	inject.c	
 FB_BEAM	arg	fb_beam	GPU and display	k	MiniIOMobileFramebuffer.cpp	frames written to the panel's memory whenever their beat comes, as before
 FB_BEAT	arg	fb_beat	GPU and display	k	MiniIOMobileFramebuffer.cpp	
 FB_CA_HZ	arg	fb_ca_hz	GPU and display	k	MiniIOMobileFramebuffer.cpp	the refresh rate told to CoreAnimation (IOMFBDisplayRefresh) when it is not to be fb_hz's
+FB_DCS	arg	fb_dcs	GPU and display	ku	MiniIOMobileFramebuffer.cpp,inject.c	SDM845 DSI0 brightness control (0 off, 1 read-only DSI0 survey, 2 DCS 0x51 write + 0x52 readback + kern.hakios_brightness)
 FB_DIFF	arg	fb_diff	GPU and display	k	MiniIOMobileFramebuffer.cpp	which pixels of the panel each frame changed (it costs: the panel's memory is slow to read)
 FB_FILTER	arg	fb_filter	GPU and display	k	MiniIOMobileFramebuffer.cpp	the picture is scaled to the panel nearest neighbour, as it once was
+FB_FLIP	arg	fb_flip	GPU and display	k	MiniIOMobileFramebuffer.cpp	SDM845 DPU 4.0 splash double-buffer flip (0 off; 2 splash slot0/slot1, mutually exclusive with fb_target_copy)
 FB_HZ	arg	fb_hz	GPU and display	k	MiniIOMobileFramebuffer.cpp	
 FB_INTF	arg	fb_intf	GPU and display	k	MiniIOMobileFramebuffer.cpp	the registers of the display interface the panel is on, for a port
+FB_LEASE_HOLD_MS	arg	fb_lease_hold_ms	GPU and display	k	hakios.gpu.cpp	stress-only delay while a completed source lease is held (0 to 100 ms)
 FB_MEASURE	arg	fb_measure	GPU and display	k	MiniIOMobileFramebuffer.cpp	how often the panel is really refreshed
+FB_PP_DIAG	arg	fb_pp_diag	GPU and display	k	MiniIOMobileFramebuffer.cpp	opt-in read-only SDM845 PINGPONG and surface-fence diagnostics
+FB_PP_EVERY	arg	fb_pp_every	GPU and display	k	MiniIOMobileFramebuffer.cpp	print every Nth sampled frame (1 to 600), plus bounded anomalies
+FB_PP_SECS	arg	fb_pp_secs	GPU and display	k	MiniIOMobileFramebuffer.cpp	diagnostic window length in seconds (1 to 600)
+FB_PP_START	arg	fb_pp_start	GPU and display	k	MiniIOMobileFramebuffer.cpp	diagnostic window start in seconds after driver startup
 FB_PRI	arg	fb_pri	GPU and display	k	MiniIOMobileFramebuffer.cpp	
 FB_QUEUE	arg	fb_queue	GPU and display	k	MiniIOMobileFramebuffer.cpp	
+FB_ROWS	arg	fb_rows	GPU and display	k	MiniIOMobileFramebuffer.cpp	four-way scalar FNV row hashing & dual-buffer dirty band updates (0 off)
+FB_SOURCE_LEASE	arg	fb_source_lease	GPU and display	k	hakios.gpu.cpp	experimental source ownership only; DPU/scanout untouched
+FB_TARGET_COPY	arg	fb_target_copy	GPU and display	k	MiniIOMobileFramebuffer.cpp	select CPU-only staging and target copy policy (0 legacy, 1 full, 2 pixel damage)
 FB_THREADS	arg	fb_threads	GPU and display	k	MiniIOMobileFramebuffer.cpp	
+FB_TIMELINE	arg	fb_timeline	GPU and display	k	MiniIOMobileFramebuffer.cpp	bounded binary RAM timeline, exported after return with oem displaytrace
+FB_TRACE_MB	arg	fb_trace_mb	GPU and display	k	MiniIOMobileFramebuffer.cpp	timeline capacity in MiB (8 to 128), never overwrites old records
+FB_TRACE_US	arg	fb_trace_us	GPU and display	k	MiniIOMobileFramebuffer.cpp	read-only hardware sampling interval in microseconds (1000 to 100000)
 FBHEIGHT	arg	fbheight	GPU and display	k	MiniIOMobileFramebuffer.cpp	
 FBSCALE	arg	fbscale	GPU and display	k	MiniIOMobileFramebuffer.cpp	the same 375 x 812 points drawn at two pixels a point instead of three
 FBSUBTYPE	arg	fbsubtype	GPU and display	k	MiniIOMobileFramebuffer.cpp	
 FBTRACE	arg	fbtrace	GPU and display	k	MiniIOMobileFramebuffer.cpp	log the first N calls of every selector (default 3)
 FBWIDTH	arg	fbwidth	GPU and display	ku	MiniIOMobileFramebuffer.cpp,inject_sb.c	
+FLASH_FAJITA	arg	flash_fajita	Haptics and torch	k	hakios.fajita_torch.c	
 GAMUT	arg	gamut	Loader	l	loader.c	
 GL	arg	gl	User space	u	inject.c,inject_sb.c	not even with a GPU; gl=1: also without one, by Mesa's software driver (slow; for working on eagl.c in QEMU)
 GLBLIT	arg	glblit	GPU and display	u	eagl.c	the surface's memory, as before
@@ -135,10 +156,16 @@ GLTRACE_UNIFORMS	arg	gltrace_uniforms	GPU and display	u	eagl.c	what the program 
 GLWAIT	arg	glwait	GPU and display	u	eagl.c	
 GLYES	arg	glyes	User space	u	inject.c	the renderer is made to answer that it has those functions after all
 GPU_CACHED	arg	gpu_cached	GPU and display	k	hakios.gpu.cpp	
+GPU_DCVS	arg	gpu_dcvs	GPU and display	k	hakios.adreno.c	
 GPU_EXACT	arg	gpu_exact	GPU and display	k	hakios.adreno.c	
+GPU_IRQ	arg	gpu_irq	GPU and display	k	hakios.adreno.c	
 GPU_KEEP	arg	gpu_keep	GPU and display	k	hakios.gpu.cpp	
+GPU_LAZY_CLEAN	arg	gpu_lazy_clean	GPU and display	k	hakios.gpu.cpp	
 GPU_LOG	arg	gpu_log	GPU and display	k	hakios.adreno.c	
+GPU_RECOVER	arg	gpu_recover	GPU and display	k	hakios.adreno.c	a submission the 3D core does not finish is given up and the core reset, so that the run goes
+GPU_RECOVER_TEST	arg	gpu_recover_test	GPU and display	k	hakios.adreno.c	
 HAPTIC_EFFECT	arg	haptic_effect	Haptics and torch	k	hakios.haptic.c	
+HEALTH_DIAG	arg	health_diag	Debugging	k	hakios.health_diag.c	
 M2V_UTRACE	arg	m2v_utrace	User space	u	HakiosMetalCA.m	Turnip's GPU trace of every render pass (u_trace) into a file, printed during the run
 MACHINE_NAME	arg	machine_name	CPU, memory and boot	k	GenericARMPE.cpp	
 MEMBENCH	arg	membench	CPU, memory and boot	k	hakios.cpufreq.c	
@@ -152,9 +179,25 @@ METAL_GMEM_DRAWS	arg	metal_gmem_draws	User space	u	HakiosMetalCA.m	GMEM for a pa
 METAL_GMEM_OFF	arg	metal_gmem_off	User space	u	HakiosMetalCA.m	
 METAL_LUMA_BOOST	arg	metal_luma_boost	User space	u	HakiosMetalCA.m	
 METAL_M2V	arg	metal_m2v	User space	u	HakiosMetalCA.m	
+METAL_POSTER	arg	metal_poster	User space	u	HakiosMetalCA.m	
 METAL_SKIP	arg	metal_skip	User space	u	HakiosMetalCA.m	
 METAL_TRACE	arg	metal_trace	User space	u	HakiosMetalCA.m	
 METAL_WATCH	arg	metal_watch	User space	u	inject.c	
+MI8RP_AGAIN	arg	mi8rp_again	User space	k	hakios.wcn3990.c	
+MI8RP_BACK	arg	mi8rp_back	User space	k	hakios.wcn3990.c	
+MI8RP_BDF	arg	mi8rp_bdf	User space	k	hakios.wcn3990.c	
+MI8RP_HOLD	arg	mi8rp_hold	User space	k	hakios.wcn3990.c	
+MI8RP_LX	arg	mi8rp_lx	User space	k	hakios.wcn3990.c	
+MI8RP_LXIRQ	arg	mi8rp_lxirq	User space	k	hakios.wcn3990.c	
+MI8RP_MSS	arg	mi8rp_mss	User space	k	hakios.wcn3990.c	
+MI8RP_PAUSE	arg	mi8rp_pause	User space	k	hakios.wcn3990.c	
+MI8RP_SERVREG	arg	mi8rp_servreg	User space	k	hakios.wcn3990.c	
+MI8RP_STEP	arg	mi8rp_step	User space	k	hakios.wcn3990.c	
+MI8RP_SVC	arg	mi8rp_svc	User space	k	hakios.wcn3990.c	
+MI8RP_WAIT	arg	mi8rp_wait	User space	k	hakios.wcn3990.c	
+MI8RP_WLAN	arg	mi8rp_wlan	User space	k	hakios.wcn3990.c	
+MI8RP_WLFW	arg	mi8rp_wlfw	User space	k	hakios.wcn3990.c	the chip is powered 3 s into the retries of msa_info (in case the modem's WLAN firmware waits for the chip), so that the log tells which of the two
+MI8RP_WSMMU	arg	mi8rp_wsmmu	User space	k	hakios.wcn3990.c	
 MIC_ADC	arg	mic_adc	Audio and battery	k	hakios.mic.c	
 MIC_INPUT	arg	mic_input	Audio and battery	k	hakios.mic.c	
 MIC_MAIN	arg	mic_main	Audio and battery	k	hakios.mic.c	
@@ -217,7 +260,11 @@ REGTRACE	arg	regtrace	CPU, memory and boot	k	(patch)
 RETURN_CPU	arg	return_cpu	CPU, memory and boot	k	loader_return.c	
 RETURN_PANIC	arg	return_panic	CPU, memory and boot	k	loader_return.c	
 ROOT_APFS	arg	root_apfs	User space	u	init.c	the root is to be the Darwin root volume on /dev/DEV -- the phone's flash, read only
+RPMH_SHARED	arg	rpmh_shared	User space	k	hakios.platform.c	
 SERIAL	arg	serial	Loader	l	loader.c	
+SLIDER	arg	slider	Touch and buttons	k	hakios.slider_fajita.c	observe; slider_seconds=1..300 (default 60), then restore/stop
+SLIDER_CONFIGURE	arg	slider_configure	Touch and buttons	k	hakios.slider_fajita.c	additionally permit reversible CTL pull[1:0] clearing
+SLIDER_SECONDS	arg	slider_seconds	Touch and buttons	k	hakios.slider_fajita.c	
 SMALL_CORES	arg	small_cores	CPU, memory and boot	k	(patch)	
 SMALL_CORES_AFTER	arg	small_cores_after	CPU, memory and boot	k	GenericARMPE.cpp	
 SOC_CMD_DB	hex	soc_cmd_db	Cellular	k	hakios.mpss.c	
@@ -239,6 +286,7 @@ SOUND_PAUSE	arg	sound_pause	Audio and battery	k	hakios.sound.c
 SOUND_SECS	arg	sound_secs	Audio and battery	k	hakios.sound.c	
 SPEAKER_PROBE	arg	speaker_probe	Audio and battery	k	hakios.speaker.c	reads registers and nothing else: the pins, the power names (below)
 SURF_CLEAR	arg	surf_clear	GPU and display	k	MiniIOSurface.cpp	kept memory is given out as it is (to see what the clearing costs; a surface is then not all zeroes)
+SURF_ROWPAD	arg	surf_rowpad	GPU and display	k	MiniIOSurface.cpp	
 SURF_WRAP	arg	surf_wrap	GPU and display	k	MiniIOSurface.cpp	surfaces around the client's pictures refused, as before methodWrapClientImage (for comparing)
 SURFTRACE	arg	surftrace	GPU and display	k	MiniIOSurface.cpp	log the first N surfaces created (default 24)
 SURFTRACE_OF	arg	surftrace_of	GPU and display	k	MiniIOSurface.cpp	
@@ -249,7 +297,7 @@ SYSTRACE_NAME	arg	systrace_name	CPU, memory and boot	k	(patch)
 THERMAL_LOG	arg	thermal_log	Chip, thermal and PMIC	k	hakios.thermal.c	a summary line this often (0: only on a rise; 60)
 THERMAL_TM0	arg	thermal_tm0	Chip, thermal and PMIC	k	hakios.thermal.c	
 THERMAL_TM1	arg	thermal_tm1	Chip, thermal and PMIC	k	hakios.thermal.c	
-TORCH	arg	torch	Haptics and torch	kl	hakios.torch.c,loader.c	a look, reading only: the arbiter's channel for the module and who may write through it, the module's type, its registers, the PMIC's temperature
+TORCH	arg	torch	Haptics and torch	kl	hakios.fajita_torch.c,hakios.torch.c,loader.c	read-only survey. torch=2: one 2 s / 100 mA test. torch=3: root-only /dev/hakios-torch, uint32_t 0..1000, synchronous write/readback.
 TORCH_MAX_S	arg	torch_max_s	Haptics and torch	k	hakios.torch.c	
 TORCH_SECS	arg	torch_secs	Haptics and torch	k	hakios.torch.c	
 TOUCH_FLIP	arg	touch_flip	Touch and buttons	k	hakios.goodix.c	
@@ -260,6 +308,7 @@ TOUCH_SPI_HZ	arg	touch_spi_hz	Touch and buttons	k	hakios.goodix.c	the bus at N H
 TU_DEBUG	arg	tu_debug	User space	u	HakiosMetalCA.m	Turnip's TU_DEBUG in the window server (sysmem, gmem, forcebin, ...)
 UFS_BENCH	arg	ufs_bench	Storage and APFS	k	hakios.ufs.c	what one request through the loader costs, by size
 UFS_CHECK	arg	ufs_check	Storage and APFS	k	hakios.ufs.c	
+UFS_DATA_FIRST	arg	ufs_data_first	Storage and APFS	kl	hakios.ufs.c,loader.c	
 UFS_GPT_CHECK	arg	ufs_gpt_check	Storage and APFS	k	hakios.ufs.c	a device-independent, read-only mailbox check
 UFS_NATIVE	arg	ufs_native	Storage and APFS	kl	hakios.ufs.c,loader.c	through this kernel's own driver instead, its own transfer list in the controller for the run, if all is as expected; 2: only look; 3: a dry run --
 UFS_NATIVE_BENCH	arg	ufs_native_bench	Storage and APFS	k	hakios.ufs.c	
@@ -269,6 +318,7 @@ UFS_NATIVE_HANG	arg	ufs_native_hang	Storage and APFS	k	hakios.ufshc.c
 UFS_NATIVE_LEAVE	arg	ufs_native_leave	Storage and APFS	k	hakios.ufshc.c	
 UFS_NATIVE_SLOTS	arg	ufs_native_slots	Storage and APFS	k	hakios.ufshc.c	
 UFS_NATIVE_SPIN	arg	ufs_native_spin	Storage and APFS	k	hakios.ufshc.c	
+UFS_NATIVE_WRITE	arg	ufs_native_write	Storage and APFS	k	hakios.ufs.c	
 UFS_PROBE	arg	ufs_probe	Loader	l	loader.c	
 UI_LITE	arg	ui_lite	User space	u	inject_sb.c	the system's own "Reduce Transparency" and "Reduce Motion" (Settings, Accessibility), for this
 USTACKS	arg	ustacks	Debugging	k	user_exception_trace.c	
@@ -286,12 +336,13 @@ VIRTIO_SOUND	arg	virtio_sound	Audio and battery	k	hakios.virtio_sound.c
 VTIMER_INTID	arg	vtimer_intid	User space	k	gic_v3_irq.c	
 WALLPAPER_CACHE	arg	wallpaper_cache	User space	u	inject_sb.c	the window that shows the wallpaper rasterized by the window server (CALayer's shouldRasterize), drawn from one texture instead of composed again
 WALLPAPER_FREEZE	arg	wallpaper_freeze	User space	u	inject_sb.c	the wallpaper as one still picture
+WCN3990	arg	wcn3990	User space	k	hakios.wcn3990.c	
 WIFI_AGAIN	arg	wifi_again	Wi-Fi	k	hakios.wifi.c	start the DSP although the one before it was shut down without having acknowledged a stop: THAT HAS RESET THE PHONE, twice of two
 WIFI_ASK	arg	wifi_ask	Wi-Fi	k	hakios.wifi.c	step 14 also asks that service a question (its capabilities) and writes down the beginning of an answer
 WIFI_BA	arg	wifi_ba	Wi-Fi	k	lx_80211.c	
 WIFI_CAL	arg	wifi_cal	Wi-Fi	k	hakios.wlfw.c	
 WIFI_DIRTY	arg	wifi_dirty	Wi-Fi	k	hakios.wifi.c	
-WIFI_FILE	arg	wifi_file	Wi-Fi	k	hakios.wifi.c	with wifi=1: the network of fw/network is not joined at the start
+WIFI_FILE	arg	wifi_file	Wi-Fi	k	hakios.wcn3990.c,hakios.wifi.c	with wifi=1: the network of fw/network is not joined at the start
 WIFI_FINE	arg	wifi_fine	Wi-Fi	k	hakios.wifi.c	such a step waits like that before every single write and call
 WIFI_HOLD	arg	wifi_hold	Wi-Fi	k	lx_bus.c	
 WIFI_IRQ	arg	wifi_irq	Wi-Fi	k	lx_bus.c	
@@ -305,15 +356,17 @@ WIFI_MAC	arg	wifi_mac	Wi-Fi	k	hakios.wifi.c	the radio's own address for the driv
 WIFI_MISSION	arg	wifi_mission	Wi-Fi	k	hakios.wlfw.c	
 WIFI_NEW	arg	wifi_new	Wi-Fi	k	hakios.wifi.c	steps K and later have not been seen to work (default: the last one)
 WIFI_PAUSE	arg	wifi_pause	Wi-Fi	k	hakios.wifi.c	
+WIFI_POWER_EARLY	arg	wifi_power_early	Wi-Fi	k	hakios.apple80211.c	
 WIFI_QUIET	arg	wifi_quiet	Wi-Fi	k	lx_bus.c	
 WIFI_RADIO_READ	arg	wifi_radio_read	Wi-Fi	k	hakios.wifi.c	step 16 does read (2: whatever mode the firmware is in)
 WIFI_READY	arg	wifi_ready	Wi-Fi	k	hakios.wlfw.c	
 WIFI_RETURN	arg	wifi_return	Wi-Fi	k	hakios.wifi.c	when all is over, go back to the loader instead of starting the system
 WIFI_SCAN	arg	wifi_scan	Wi-Fi	k	lx_bus.c	
 WIFI_SMMU	arg	wifi_smmu	Wi-Fi	k	hakios.wifi.c	before any step: read what the boot chain has set up in the SMMU for the radio's stream (smmu_look() below; nothing is written)
-WIFI_STATION	arg	wifi_station	Wi-Fi	k	lx_bus.c	
+WIFI_STATION	arg	wifi_station	Wi-Fi	k	hakios.wcn3990.c,hakios.wifi.c,lx_bus.c	with wifi_lx=2: the driver stays up and its station is the kernel's to ask (sys/hakios.sta.h); nothing is joined by the driver itself
 WIFI_STEP	arg	wifi_step	Wi-Fi	k	hakios.wifi.c	
 WIFI_WAIT	arg	wifi_wait	Wi-Fi	k	hakios.wifi.c	how long step 11 watches for the DSP to say that it is up (default 10)
 WIFI_WATCH	arg	wifi_watch	Wi-Fi	k	hakios.wifi.c	
+WIFI_WCN	arg	wifi_wcn	User space	k	hakios.wcn3990.c	
 WIFI_WIDE	arg	wifi_wide	Wi-Fi	k	lx_80211.c	
 XPCPROXY_IDVERSION	arg	xpcproxy_idversion	CPU, memory and boot	k	(patch)	

@@ -73,6 +73,10 @@ check("erase and oem unlock are caught too", {**SRC, "tools/a.sh": "fastboot era
 loader = {"xnuloader/loader.c": "void f(void) { bio->write_blocks(bio, 0, 0, 1, b); }\n"}
 check("the loader writing blocks, undeclared, fails", {**SRC, **loader}, "", False, ["xnuloader/loader.c"])
 check("the loader writing blocks, declared, passes", {**SRC, **loader}, "flash xnuloader/loader.c its log to logdump\n", True, ["xnuloader/loader.c"])
+native_ufs = {"drivers/storage/hakios.ufshc.c": "int ufshc_write_blocks(void) { return 0; }\n"}
+check("the native UFS writer requires provenance", {**SRC, **native_ufs}, "", False, ["drivers/storage/hakios.ufshc.c"])
+check("a declared native UFS writer passes", {**SRC, **native_ufs},
+      "flash drivers/storage/hakios.ufshc.c bounded write transport\n", True, ["declared exception"])
 check("a C file elsewhere may use the name", {**SRC, "src/other.c": "int write_blocks(int x);\n"}, "", True)
 
 check("firmware compiled into a header fails", {**SRC, "src/fw.h": FIRMWARE}, "", False, ["src/fw.h"])

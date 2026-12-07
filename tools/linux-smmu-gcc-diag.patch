@@ -1,0 +1,129 @@
+--- a/drivers/clk/qcom/Kconfig
++++ b/drivers/clk/qcom/Kconfig
+@@ -829,6 +829,17 @@
+ 	  Say Y if you want to use peripheral devices such as UART, SPI,
+ 	  i2C, USB, UFS, SDDC, PCIe, etc.
+ 
++config SDM845_GCC_SMMU_DIAG
++	bool "Fajita SMMU diagnostic GCC exclusions"
++	depends on SDM_GCC_845=y && ARM_SMMU_SW_STATE && OF
++	default n
++	help
++	  With smmu_ram_diag=1 on OnePlus 6T, omit Camera AHB/AXI/XO
++	  registration and the two MMSS/GPU GPLL0 probe writes. Malformed
++	  or duplicate requests fail GCC probe before mapping registers.
++	  This is not complete hardware isolation: GDSC, RPMh and other
++	  shared initialization remain. Do not use as boot authorization.
++
+ config SDM_GPUCC_845
+ 	tristate "SDM845 Graphics Clock Controller"
+ 	depends on ARM64 || COMPILE_TEST
+--- a/drivers/clk/qcom/gcc-sdm845.c
++++ b/drivers/clk/qcom/gcc-sdm845.c
+@@ -4,6 +4,8 @@
+  */
+ 
+ #include <linux/kernel.h>
++#include <linux/init.h>
++#include <linux/slab.h>
+ #include <linux/bitops.h>
+ #include <linux/err.h>
+ #include <linux/platform_device.h>
+@@ -3986,26 +3988,36 @@
+ 	DEFINE_RCG_DFS(gcc_qupv3_wrap1_s7_clk_src),
+ };
+ 
++#include "gcc-sdm845-diag.h"
++
+ static int gcc_sdm845_probe(struct platform_device *pdev)
+ {
+ 	const struct qcom_cc_desc *gcc_desc;
+ 	struct regmap *regmap;
+-	int ret;
++	int ret, diag;
++
++	gcc_desc = of_device_get_match_data(&pdev->dev);
++	if (!gcc_desc)
++		return -ENODEV;
++	diag = gcc_sdm845_diag_prepare(pdev, &gcc_desc);
++	if (diag < 0)
++		return diag;
+ 
+ 	regmap = qcom_cc_map(pdev, &gcc_sdm845_desc);
+ 	if (IS_ERR(regmap))
+ 		return PTR_ERR(regmap);
+ 
+ 	/* Disable the GPLL0 active input to MMSS and GPU via MISC registers */
+-	regmap_update_bits(regmap, 0x09ffc, 0x3, 0x3);
+-	regmap_update_bits(regmap, 0x71028, 0x3, 0x3);
++	if (!diag) {
++		regmap_update_bits(regmap, 0x09ffc, 0x3, 0x3);
++		regmap_update_bits(regmap, 0x71028, 0x3, 0x3);
++	}
+ 
+ 	ret = qcom_cc_register_rcg_dfs(regmap, gcc_dfs_clocks,
+ 					ARRAY_SIZE(gcc_dfs_clocks));
+ 	if (ret)
+ 		return ret;
+ 
+-	gcc_desc = of_device_get_match_data(&pdev->dev);
+ 	return qcom_cc_really_probe(&pdev->dev, gcc_desc, regmap);
+ }
+ 
+--- /dev/null
++++ b/drivers/clk/qcom/gcc-sdm845-diag.h
+@@ -0,0 +1,54 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __GCC_SDM845_DIAG_H__
++#define __GCC_SDM845_DIAG_H__
++
++#ifdef CONFIG_SDM845_GCC_SMMU_DIAG
++static int gcc_sdm845_diag_request __ro_after_init;
++
++static int __init gcc_sdm845_diag_setup(char *value)
++{
++	if (gcc_sdm845_diag_request || !value || strcmp(value, "1")) {
++		gcc_sdm845_diag_request = -EINVAL;
++		return -EINVAL;
++	}
++	gcc_sdm845_diag_request = 1;
++	return 0;
++}
++early_param("smmu_ram_diag", gcc_sdm845_diag_setup);
++#endif
++
++static int gcc_sdm845_diag_prepare(struct platform_device *pdev,
++				  const struct qcom_cc_desc **desc)
++{
++#ifdef CONFIG_SDM845_GCC_SMMU_DIAG
++	struct qcom_cc_desc *copy;
++	struct clk_regmap **clks;
++
++	if (gcc_sdm845_diag_request <= 0)
++		return gcc_sdm845_diag_request;
++	if (!of_machine_is_compatible("oneplus,fajita") ||
++	    !of_device_is_compatible(pdev->dev.of_node, "qcom,gcc-sdm845"))
++		return -ENODEV;
++	if (*desc != &gcc_sdm845_desc)
++		return -EINVAL;
++
++	copy = devm_kmemdup(&pdev->dev, *desc, sizeof(*copy), GFP_KERNEL);
++	if (!copy)
++		return -ENOMEM;
++	clks = devm_kmemdup(&pdev->dev, gcc_sdm845_clocks,
++			    sizeof(gcc_sdm845_clocks), GFP_KERNEL);
++	if (!clks)
++		return -ENOMEM;
++
++	/* Keep the shared descriptor and clock init flags unchanged. */
++	clks[GCC_CAMERA_AHB_CLK] = NULL;
++	clks[GCC_CAMERA_AXI_CLK] = NULL;
++	clks[GCC_CAMERA_XO_CLK] = NULL;
++	copy->clks = clks;
++	*desc = copy;
++	return 1;
++#else
++	return 0;
++#endif
++}
++#endif

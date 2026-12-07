@@ -4,5 +4,10 @@
 
 driver HAPTIC
 	file    bsd/dev/hakios.haptic.c
-	help    the vibration motor: an Awinic AW86927 driving a linear resonant actuator (haptic=N), its waveforms
-	help    from fw-haptic/
+	help    haptic lifecycle and AW86927 LRA (haptic=N), or the selected device backend;
+	help    fw-haptic/ waveforms are needed only by AW86927, not PMI8998
+
+driver HAPTIC8998
+	default n
+	file    bsd/dev/hakios.haptic8998.c
+	help    PMI8998 vibration motor for OnePlus 6T (fajita, haptic=1..5, /dev/hakios-haptic)

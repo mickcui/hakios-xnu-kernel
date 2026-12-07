@@ -1229,6 +1229,7 @@ HM_REFUSES_OUT_LOUD
 - (hakios_metal_queue *)hakiosQueue;
 - (dispatch_queue_t)hakiosCompletionQueue;
 - (BOOL)hakiosDeferring;
+- (BOOL)hakiosOnDeferred;
 - (void)hakiosDefer:(dispatch_block_t)commit;
 @end
 
@@ -1238,6 +1239,7 @@ HM_REFUSES_OUT_LOUD
 	NSMutableArray *_scheduled, *_completed; /* handler blocks, copied to the heap */
 	NSError *_error;
 	BOOL _committed;
+	BOOL _submissionDone;                   /* source lease: CPU commit retired, including terminal error */
 	BOOL _owesSlot;                          /* holds one of the queue's maxCommandBufferCount slots */
 	double _committedAt;                     /* host seconds, for the GPU times Metal reports */
 	double _createdAt;                       /* ...and when it was made: metal_fps's encoding time */
@@ -1250,6 +1252,7 @@ HM_REFUSES_OUT_LOUD
 - (void)hakiosTurnAtCommit:(id)texture;
 - (hakios_metal_cb *)hakiosCommandBuffer;
 - (double)hakiosCreatedAt;
+- (void)hakiosSubmissionReady;
 @end
 
 /* A parallel render encoder: one pass whose draws come from several sub-encoders, filled on any thread in any order and
@@ -1351,6 +1354,30 @@ HM_REFUSES_OUT_LOUD
  * the buffer for it showed nothing at all. Boot-arg metal_strict ends the buffer in error instead, as the plug-in
  * always did: what to boot with to find the first refusal of a frame; and HAKIOS_METAL_STRICT=1 in a process's
  * environment, read at each command buffer, for the tests whose refusals are checked by the buffer's error. */
+/* Independent of metal_defer: a source lease needs submission, not completion,
+ * before CoreAnimation can publish SwapEnd. Exact boot-arg token, opt-in only. */
+static BOOL
+hm_source_lease(void)
+{
+	static dispatch_once_t once;
+	static BOOL enabled;
+	dispatch_once(&once, ^{
+		char args[1024] = {0};
+		size_t size = sizeof(args) - 1;
+		if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
+			const char *p = args;
+			while (*p) {
+				p += strspn(p, " \t\r\n");
+				size_t n = strcspn(p, " \t\r\n");
+				if (n == sizeof("fb_source_lease=1") - 1 && !strncmp(p, "fb_source_lease=1", n)) enabled = YES;
+				p += n;
+			}
+		}
+		if (enabled) fprintf(stderr, "sourcelease: producer submission barrier enabled (GPU-only experiment)\n");
+	});
+	return enabled;
+}
+
 static BOOL
 hm_strict(void)
 {
@@ -2124,15 +2151,18 @@ hm_boot_arg_set(const char *what)
 	 * through SiriUICore, mediaserverd, ...) finds pipeline libraries made for Apple's GPUs with no default.metallib
 	 * beside them and aborts, while without a device it takes the road it takes today. Boot-arg metal_all=1: all. */
 	{
-		static int all = -1;
+		static int all = -1, poster = -1;
 		char args[1024] = "";
 		size_t size = sizeof(args) - 1;
 		const char *name = getprogname();
 
 		if (all < 0) {
-			all = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "metal_all=1") != NULL;
+			int ok = sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0;
+			all = ok && strstr(args, "metal_all=1") != NULL;
+			poster = ok && strstr(args, "metal_poster=1") != NULL;
 		}
-		if (!all && (name == NULL || strcmp(name, "backboardd") != 0)) {
+		if (!all && (name == NULL ||
+		    (strcmp(name, "backboardd") != 0 && !(poster && strcmp(name, "PosterBoard") == 0)))) {
 			HM_ONCE("%s is not shown the device: the window server alone is (metal_all=1: every process)\n", name ? name : "?");
 			return nil;     /* (not released: before -init, _MTLDevice's -dealloc reads what -init never set) */
 		}
@@ -4639,6 +4669,15 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 	if (![self hakiosRegion:region level:level slice:slice bytes:bytes isFor:"replaceRegion"]) {
 		return;
 	}
+	BOOL sourceLocked = NO;
+	if (hm_source_lease() && _iosurface != NULL && !_shadow) {
+		if (IOSurfaceLock(_iosurface, 0, NULL) != kIOReturnSuccess) {
+			hm_print("source lease: CPU replaceRegion refused for GPU-owned IOSurface %u\n", IOSurfaceGetID(_iosurface));
+			return;
+		}
+		sourceLocked = YES;
+	}
+	@try {
 	/* a 2D array's layer SLICE, or a cube's face: the core's slice copy, one slice at the layer */
 	if (hm_layered(hakios_metal_texture_type(_texture))) {
 		if (hakios_metal_texture_replace_3d(_texture, (unsigned)level, (unsigned)region.origin.x, (unsigned)region.origin.y, (unsigned)slice, (unsigned)region.size.width,
@@ -4666,6 +4705,9 @@ static uint8_t hm_clamp8(float v) { return v <= 0 ? 0 : v >= 255 ? 255 : (uint8_
 		hm_print("refused: replaceRegion of %lux%lu at (%lu, %lu), the caller's rows %lu bytes apart: %s; nothing is copied\n",
 			 (unsigned long)region.size.width, (unsigned long)region.size.height, (unsigned long)region.origin.x,
 			 (unsigned long)region.origin.y, (unsigned long)bytesPerRow, hakios_metal_error());
+	}
+	} @finally {
+		if (sourceLocked) IOSurfaceUnlock(_iosurface, 0, NULL);
 	}
 }
 
@@ -5091,6 +5133,13 @@ HM_REFUSES_OUT_LOUD
 /* A command buffer that waits for an event is committed to the GPU on _deferred once the value has come; every buffer
  * committed after it, while one is held, goes the same way, so that the queue's order is the order they reach the GPU
  * in (Metal's: a queue's buffers run in commit order). */
+static char hm_deferred_queue_key;
+
+- (BOOL)hakiosOnDeferred
+{
+	return dispatch_get_specific(&hm_deferred_queue_key) == (void *)self;
+}
+
 - (BOOL)hakiosDeferring
 {
 	return __atomic_load_n(&_deferring, __ATOMIC_ACQUIRE) != 0;
@@ -5101,6 +5150,7 @@ HM_REFUSES_OUT_LOUD
 	@synchronized (self) {
 		if (_deferred == NULL) {
 			_deferred = dispatch_queue_create("hakios.metal.deferred-commits", DISPATCH_QUEUE_SERIAL);
+			dispatch_queue_set_specific(_deferred, &hm_deferred_queue_key, (void *)self, NULL);
 		}
 	}
 	__atomic_add_fetch(&_deferring, 1, __ATOMIC_ACQ_REL);
@@ -6288,13 +6338,34 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	if (![_turned containsObject:texture]) [_turned addObject:texture];
 }
 
+static void
+hm_submission_ready(hakios_metal_cb *cb, void *context)
+{
+	(void)cb;
+	[(HakiosMetalCommandBuffer *)context hakiosSubmissionReady];
+}
+
+- (void)hakiosSubmissionReady
+{
+	/* Publish before handlers: an inline failure/completion handler may wait on
+	 * this very buffer. _sent must never depend on that handler returning. */
+	@synchronized (self) { _submissionDone = YES; }
+	dispatch_semaphore_signal(_sent);
+	[self hakiosDeliverScheduled];
+}
+
 - (void)commit
 {
 	BOOL met = YES;
+	const BOOL lease = hm_source_lease();
 
 	if (_committed) {
 		HM_ONCE("a command buffer was committed twice; Metal asserts on that, this plug-in does nothing the second time\n");
 		return;
+	}
+	if (lease) {
+		[self retain];  /* invocation lifetime, distinct from hm_completed's ownership */
+		_sent = dispatch_semaphore_create(0);
 	}
 	_committed = YES;
 	_committedAt = hm_now();
@@ -6306,32 +6377,55 @@ hm_completed(hakios_metal_cb *cb, void *context)
 	for (NSArray *w in _waits) {
 		met = met && [[w objectAtIndex:0] hakiosReached:[[w objectAtIndex:1] unsignedLongLongValue]];
 	}
+	BOOL unsupported = lease && (!met || [_queue hakiosOnDeferred]);
+	if (unsupported) {
+		/* A synchronous submission barrier cannot wait for an event that the caller
+		 * may only signal with its NEXT commit, nor queue behind its own callback.
+		 * Refuse these producer paths explicitly; they need pending-generation tokens
+		 * before they can participate in this Phase-1 contract. Never silently hang. */
+		hakios_metal_cb_fail(_cb, !met ? "source lease: unresolved event dependency is unsupported" :
+		    "source lease: reentrant commit on deferred queue is unsupported");
+		HM_ONCE("source lease: refusing unresolved-event/reentrant commit instead of deadlocking\n");
+	}
 	hm_fps_encoded(_committedAt - _createdAt, !met || [_queue hakiosDeferring]);
-	if (!met || [_queue hakiosDeferring]) {
+	if (!unsupported && (!met || [_queue hakiosDeferring])) {
 		/* held: committed to the GPU from the queue's own serial queue once every value it waits for has come */
 		NSArray *waits = [_waits copy];
 
-		_sent = dispatch_semaphore_create(0);
+		if (!lease) _sent = dispatch_semaphore_create(0);
 		[self retain];
 		[_queue hakiosDefer:^{
 			for (NSArray *w in waits) {
 				[[w objectAtIndex:0] hakiosWaitFor:[[w objectAtIndex:1] unsignedLongLongValue]];
 			}
 			[waits release];
-			hakios_metal_cb_commit(_cb, hm_completed, self);
-			dispatch_semaphore_signal(_sent);
-			[self hakiosDeliverScheduled];
+			if (lease) {
+				hakios_metal_cb_commit_scheduled(_cb, hm_submission_ready, hm_completed, self);
+			} else {
+				hakios_metal_cb_commit(_cb, hm_completed, self);
+				dispatch_semaphore_signal(_sent);
+				[self hakiosDeliverScheduled];
+			}
 			[self release];
 		}];
+		if (lease) {
+			[self waitUntilScheduled];
+			[self release];
+		}
 		return;
 	}
 	{
 		const double began = hm_now();
 
-		hakios_metal_cb_commit(_cb, hm_completed, self);
+		if (lease) {
+			hakios_metal_cb_commit_scheduled(_cb, hm_submission_ready, hm_completed, self);
+		} else {
+			hakios_metal_cb_commit(_cb, hm_completed, self);
+		}
 		hm_fps_commit(hm_now() - began);
 	}
-	[self hakiosDeliverScheduled];
+	if (lease) [self release];
+	else [self hakiosDeliverScheduled];
 }
 
 /* abstract in _MTLCommandBuffer (its body is doesNotRecognizeSelector:), so inheriting it aborts. The deadline is
@@ -6350,7 +6444,11 @@ hm_completed(hakios_metal_cb *cb, void *context)
 		HM_ONCE("a command buffer was waited on for scheduling before it was committed; Metal would wait for ever, "
 			"this plug-in returns\n");
 	}
-	/* committed: hakios_metal_cb_commit returned with it scheduled, so there is nothing left to wait for */
+	if (hm_source_lease() && _committed) {
+		dispatch_semaphore_wait(_sent, DISPATCH_TIME_FOREVER);
+		dispatch_semaphore_signal(_sent);
+	}
+	/* Outside the experiment retain the legacy nonblocking behavior. */
 }
 
 - (void)waitUntilCompleted
@@ -6428,7 +6526,7 @@ hm_completed(hakios_metal_cb *cb, void *context)
 		return;
 	}
 	@synchronized (self) {
-		if (!_committed) {
+		if (hm_source_lease() ? !_submissionDone : !_committed) {
 			if (_scheduled == nil) {
 				_scheduled = [[NSMutableArray alloc] init];
 			}

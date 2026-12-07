@@ -746,6 +746,27 @@ hakios_torch_init(void)
 	if (!PE_parse_boot_argn("torch", &level, sizeof(level)) || level == 0) {
 		return;
 	}
+	/* PMI8998 is NOT register-compatible with Redwood's PM8350C. Reject
+	 * SDM845 even when its optional backend was not built. A device-specific
+	 * build must never fall back to Redwood on an unrecognized machine.
+	 */
+	uint64_t midr = __builtin_arm_rsr64("MIDR_EL1");
+	uint32_t implementer = (midr >> 24) & 0xff, part = (midr >> 4) & 0xfff;
+	bool device_backend = false;
+#ifdef HAKIOS_TORCH_PMI8998
+	device_backend = true;
+#endif
+	if (device_backend || (implementer == 0x51 && (part == 0x802 || part == 0x803)) ||
+	    PE_state.video.v_baseAddr == 0x9d400000UL) {
+		level = 0; /* keep the Redwood quiesce path inert */
+#ifdef HAKIOS_TORCH_PMI8998
+		extern void hakios_fajita_torch_init(void);
+		hakios_fajita_torch_init();
+#else
+		say("torch: SDM845 refused; build TORCH_PMI8998 for PMI8998\n");
+#endif
+		return;
+	}
 	level = level > 3 ? 3 : level;
 	if (kernel_thread_start(torch_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
@@ -756,6 +777,11 @@ hakios_torch_init(void)
 void
 hakios_torch_quiesce(void)
 {
+#ifdef HAKIOS_TORCH_PMI8998
+	extern void hakios_fajita_torch_quiesce(void);
+	hakios_fajita_torch_quiesce();
+	return;
+#endif
 	uint8_t module = 0xff, channels = 0xff, target = 0xff;
 
 	if (level < 2 || flash.write == 0) {

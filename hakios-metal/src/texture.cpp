@@ -463,7 +463,7 @@ std::shared_ptr<Texture> Texture::make(Gpu& gpu, const TextureDesc& desc, std::s
             if (staging == nullptr) return nullptr;
         }
         fd_dev_id id{};
-        id.chip_id = a6xx::kChipId;
+        id.chip_id = a6xx::activeChip().chipId;
         const struct ::fd_dev_info* dev = ::fd_dev_info_raw(&id);
         fdl_layout l{};
         l.ubwc = true;
@@ -1242,8 +1242,11 @@ bool makeSampler(const SamplerDesc& d, Sampler* out, std::string* why) {
     if (d.minFilter > 2 || d.magFilter > 2) {
         return refuse(why, "sampler filters min " + n(d.minFilter) + " mag " + n(d.magFilter) + ": Nearest (0), Linear (1) or bicubic (2)");
     }
-    // bicubic is the TP's own cubic filter, which this chip has (freedreno_devices.py a6xx_gen4 has_tex_filter_cubic;
-    // turnip's VK_FILTER_CUBIC_EXT, tu6_tex_filter)
+    // bicubic is the TP's own cubic filter, which the A635 has (freedreno_devices.py a6xx_gen4 has_tex_filter_cubic;
+    // turnip's VK_FILTER_CUBIC_EXT, tu6_tex_filter) and the A630 (gen1) has not: refused there, as turnip does not offer it
+    if ((d.minFilter == 2 || d.magFilter == 2) && !a6xx::activeChip().hasTexFilterCubic) {
+        return refuse(why, std::string("a bicubic sampler filter: the ") + a6xx::activeChip().name + " has no cubic filter");
+    }
     auto filter = [](uint32_t m) { return m == 2 ? A6XX_TEX_CUBIC : m == 1 ? A6XX_TEX_LINEAR : A6XX_TEX_NEAREST; };
     f.min = filter(d.minFilter);
     f.mag = filter(d.magFilter);

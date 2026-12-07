@@ -21,7 +21,8 @@ an argument means is in the head of that file, and for the stable ones in tools/
 What is looked for:
   the kernel   PE_parse_boot_argn("name" ...) and PE_parse_boot_arg_str("name" ...), in xnu/files/ and in the lines
                xnu/hakios.patch adds to Apple's files
-  the loader   starts_with(c, "name=...") on the payload's command line, in xnuloader/
+  the loader   starts_with(c, "name=...") or a bounded memcmp(token, key, sizeof(key) - 1) against a literal
+               name= key on the payload's command line, in xnuloader/
   user space   a name given to strstr()/strncmp() on sysctl kern.bootargs, in userland/src/ (seen: sb_delay=, touch_lat=1,
                ca_vbl=1 ...), or to the Metal plug-in's helper hm_boot_arg_set("metal_m2v=1")
 """
@@ -52,6 +53,8 @@ OPTION_CALL = re.compile(r'\boption\(\s*"([a-z][a-z0-9_]*)"')
 BOOT_ARG_DEF = re.compile(r'^boot_arg\(const char \*name\)', re.M)
 BOOT_ARG_CALL = re.compile(r'\bboot_arg\(\s*"([a-z][a-z0-9_]*)"')
 LOADER = re.compile(r'starts_with\((?:c|cmd|p|a|s), "([a-z][a-z0-9_.]*)=')
+LOADER_KEYS = re.compile(r'\b([a-z_][a-z0-9_]*)\[\]\s*=\s*"([a-z][a-z0-9_.]*)="')
+LOADER_TOKENS = re.compile(r'\bmemcmp\(\s*token\s*,\s*([a-z_][a-z0-9_]*)\s*,\s*sizeof\(\s*\1\s*\)\s*-\s*1\s*\)')
 # user space reads sysctl kern.bootargs into a buffer called arguments, args or argument, and looks in it with strstr:
 # strstr(arguments, "gltrace_at="), strstr(args, "touch_lat=1"): the name is what stands before the =
 USER = re.compile(r'strstr\(\s*(?:arguments|args|argument)\s*,\s*"([a-z][a-z0-9_]*)=')
@@ -64,16 +67,17 @@ GROUPS = [
     ("Security stand-ins", r"kern_minimac|miniamfi"),
     ("Wi-Fi", r"hakios\.(wifi|wlfw|lx|sta|apple80211)\.|^lx_[a-z0-9]+\.c$"),     # wifi/lx/src/lx_*.c: the Linux layer
     ("Cellular", r"hakios\.(mpss|ipa|cell|nas|qmi)\."),
-    ("Audio and battery", r"hakios\.(adsp|audio|sound|speaker|mic|virtio_sound|battery|battguard)\."),
-    ("Cameras", r"hakios\.camera\."),
-    ("Touch and buttons", r"hakios\.(goodix|input|buttons|virtio_input)\."),
+    ("Audio and battery", r"hakios\.(adsp|audio|sound|speaker|mic|virtio_sound|battery|battguard)(?:_[a-z0-9]+)?\."),
+    ("Cameras", r"hakios\.camera(?:_[a-z0-9]+)?\."),
+    ("Touch and buttons", r"hakios\.(goodix|input|buttons|virtio_input|slider_fajita)\."),
+    ("Bluetooth", r"hakios\.bt(?:_[a-z0-9]+)?\."),
     ("Storage and APFS", r"hakios\.(ufs|ufshc|virtio_blk|sparse|apfs_check)\.|apfs_vfsops\."),
     ("Network", r"hakios\.(net|virtio_net)\."),
-    ("Haptics and torch", r"hakios\.(haptic|torch)\."),
+    ("Haptics and torch", r"hakios\.(haptic|torch|fajita_torch)\."),
     ("Chip, thermal and PMIC", r"hakios\.(socinfo|thermal|pmic)\."),
     ("Version", r"hakios\.version\."),
     ("CPU, memory and boot", r"hakios\.cpufreq\.|GenericARMPE|loader_return|\(patch\)"),
-    ("Debugging", r"user_exception_trace"),
+    ("Debugging", r"user_exception_trace|hakios\.health_diag\."),
     ("Loader", r"loader\.c"),
     ("User space", r"."),
 ]
@@ -104,11 +108,44 @@ def tracked(root):
     return [p.decode() for p in out.split(b"\0") if p]
 
 
+def device_driver_sources(root):
+    """Registered local device/SoC sources live in separate, often ignored repositories."""
+    sources = set()
+    for family in ("devices", "socs"):
+        top = os.path.join(root, family)
+        if not os.path.isdir(top):
+            continue
+        for name in sorted(os.listdir(top)):
+            layer = os.path.join(top, name)
+            for suffix in ("drivers", os.path.join("soc", "drivers")):
+                drivers = os.path.join(layer, suffix)
+                if not os.path.isdir(drivers):
+                    continue
+                for subsystem in sorted(os.listdir(drivers)):
+                    directory = os.path.join(drivers, subsystem)
+                    conf = os.path.join(directory, "conf")
+                    if not os.path.isfile(conf):
+                        continue
+                    with open(conf, encoding="utf-8") as stream:
+                        for line in stream:
+                            fields = line.split()
+                            if len(fields) >= 2 and fields[0] in ("file", "standard"):
+                                source = os.path.join(directory, os.path.basename(fields[1]))
+                                if os.path.isfile(source):
+                                    sources.add(os.path.relpath(source, root).replace(os.sep, "/"))
+                    for header in sorted(os.listdir(directory)):
+                        source = os.path.join(directory, header)
+                        if header.endswith(".h") and os.path.isfile(source):
+                            sources.add(os.path.relpath(source, root).replace(os.sep, "/"))
+    return sources
+
+
 def scan(root, keep=None):
-    """{name: {"kernel": {files}, "loader": {files}, "user": {files}, "str": {files}}} found in the tracked source.
+    """{name: {"kernel": {files}, "loader": {files}, "user": {files}, "str": {files}}} from common and registered device sources.
     `keep`, if given, is filled with {file name: text} of every source file read (the descriptions are taken from it)."""
     found = collections.defaultdict(lambda: {"kernel": set(), "loader": set(), "user": set(), "str": set()})
-    for f in tracked(root):
+    local = device_driver_sources(root)
+    for f in sorted(set(tracked(root)) | local):
         if not f.endswith((".c", ".cpp", ".m", ".h", ".patch")):
             continue
         try:
@@ -122,7 +159,7 @@ def scan(root, keep=None):
             text = "\n".join(l[1:] for l in text.splitlines() if l.startswith("+") and not l.startswith("+++"))
             base = "(patch)"
         # the kernel's side: where the drivers are kept (xnu/files/ until they moved to drivers/<subsystem>/) and the Linux layer
-        if f.startswith(("xnu/", "drivers/", "wifi/lx/src/")):
+        if f.startswith(("xnu/", "drivers/", "wifi/lx/src/")) or f in local:
             for m in KERNEL.finditer(text):
                 found[m.group(1)]["kernel"].add(base)
             for m in STRING.finditer(text):
@@ -137,6 +174,10 @@ def scan(root, keep=None):
         if f.startswith("xnuloader/") and f.endswith(".c"):
             for m in LOADER.finditer(text):
                 found[m.group(1)]["loader"].add(base)
+            compared = set(LOADER_TOKENS.findall(text))
+            for key, name in LOADER_KEYS.findall(text):
+                if key in compared:
+                    found[name]["loader"].add(base)
         if f.startswith("userland/src/"):
             for m in USER.finditer(text):
                 found[m.group(1)]["user"].add(base)

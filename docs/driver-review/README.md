@@ -24,6 +24,10 @@ checked about them.
 
 Each report ends with a "Fix status" section: what was fixed and where, and what was left and why.
 
+The 2026-11-15 health-admission addendum in [adsp-battery-cpufreq.md](adsp-battery-cpufreq.md) covers the new common snapshot core, native BQ/SDM845 thermal producers and Fajita Camera start gates. Its evidence is host sanitizers/concurrency and an independent XNU link, not a phone run; the older QEMU results above do not cover that new code.
+
+The 2026-11-15 Fajita r4-first-error addendum in [camera-haptic-torch.md](camera-haptic-torch.md) covers TRANS-before-SMR publication and the bounded inactive-slot FAULT restoration encoding. Actual-C regression and an independent capture-enabled XNU link passed; the r5 repair has no phone-frame or hardware-restoration acceptance.
+
 ## Decisions that are not mechanical (open)
 
 These are in the reports; they are listed here because a fix is a choice, not a repair.

@@ -35,6 +35,7 @@
 #include <sys/conf.h>
 #include <sys/disk.h>
 #include <sys/errno.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/hakios.virtio_blk.h>
 #include <vm/vm_kern.h>
@@ -141,7 +142,16 @@ static LCK_GRP_DECLARE(blk_lck_grp, "hakios-virtio-blk");
 static struct blk_device blk_dev;
 static bool blk_ready;
 static bool blk_writable;               /* virtio_blk=2 */
+static bool blk_write_failed;           /* sticky after injected sync failure */
+static uint32_t blk_sync_count;
+static uint32_t blk_sync_fail_at;       /* QEMU test only: fail DKIOCSYNCHRONIZE at Nth call (0 = off) */
 static int blk_bmajor = -1, blk_cmajor = -1;
+
+SYSCTL_DECL(_kern_hakios);
+SYSCTL_UINT(_kern_hakios, OID_AUTO, virtio_blk_sync_count, CTLFLAG_RD | CTLFLAG_LOCKED, &blk_sync_count, 0,
+    "cache sync ioctls handled by QEMU virtio-blk");
+SYSCTL_UINT(_kern_hakios, OID_AUTO, virtio_blk_sync_fail_at, CTLFLAG_RW | CTLFLAG_LOCKED, &blk_sync_fail_at, 0,
+    "QEMU test fault injection: fail virtio-blk cache sync at this call count (0 disables)");
 
 /* One of this driver's devices: every request is a trip through the hypervisor */
 bool
@@ -310,8 +320,8 @@ blk_dev_strategy(buf_t bp)
 		buf_biodone(bp);
 		return;
 	}
-	if (!(buf_flags(bp) & B_READ) && !blk_writable) {
-		buf_seterror(bp, EROFS);         /* this device writes only with virtio_blk=2 */
+	if (!(buf_flags(bp) & B_READ) && (!blk_writable || blk_write_failed)) {
+		buf_seterror(bp, blk_writable ? EIO : EROFS);         /* this device writes only with virtio_blk=2 */
 		buf_biodone(bp);
 		return;
 	}
@@ -397,6 +407,17 @@ blk_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag,
 		return 0;
 	case DKIOCSYNCHRONIZE:
 	case DKIOCSYNCHRONIZECACHE:
+		if (blk_writable) {
+			lck_mtx_lock(&d->lock);
+			blk_sync_count++;
+			if (blk_write_failed || (blk_sync_fail_at != 0 && blk_sync_count >= blk_sync_fail_at)) {
+				blk_write_failed = true;
+				lck_mtx_unlock(&d->lock);
+				printf("virtio-blk: injected cache sync failure at sync #%u\n", blk_sync_count);
+				return EIO;
+			}
+			lck_mtx_unlock(&d->lock);
+		}
 		/* no VIRTIO_BLK_F_FLUSH is taken, so the device writes through: a write that came back is on the disk */
 		return 0;
 	default:

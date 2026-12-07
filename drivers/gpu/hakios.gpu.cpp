@@ -36,6 +36,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOSubMemoryDescriptor.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <mach/mach_time.h>
 #include <mach/vm_param.h>
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
@@ -59,8 +60,10 @@ uint32_t hakios_gpu_submit(const uint64_t * addresses, const uint32_t * words, u
 extern uint32_t gpu_log;
 bool hakios_gpu_done(uint32_t fence);
 uint32_t hakios_gpu_last(void);
+bool hakios_gpu_snapshot(uint32_t * submitted, uint32_t * completed, uint32_t * faults);
 void hakios_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
 void hakios_gpu_report(const char * why);
+bool hakios_gpu_recover(void);
 void hakios_gpu_stop(void);
 
 void HakiosGPUStart(void);
@@ -192,6 +195,9 @@ static struct {
 	uint64_t making;                        /* ... and the time it took to make the others */
 } gGPUStat;
 
+extern "C" bool mi8_gpu_wait_irq(uint32_t fence) __attribute__((weak));
+static TUNABLE(uint32_t, gGPULazyClean, "gpu_lazy_clean", 0);
+
 /* Wait for the 3D core to be done with submission `fence`; with the lock held, which is let go of while waiting. */
 static bool
 gpuWait(uint32_t fence, uint64_t milliseconds)
@@ -211,26 +217,130 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 			break;                  /* (a GPU that has stopped answering is not waited for again) */
 		}
 		IOLockUnlock(gGPULock);
-		delay_for_interval(GPU_ASK_AGAIN_US, NSEC_PER_USEC);
+		if (mi8_gpu_wait_irq == NULL || !mi8_gpu_wait_irq(fence)) {
+			delay_for_interval(GPU_ASK_AGAIN_US, NSEC_PER_USEC);
+		}
 		IOLockLock(gGPULock);
 	}
 	if (milliseconds >= 1000 && !gGPUReported) {
 		gGPUReported = true;
 		hakios_gpu_report("no answer");
+		/* (gpu_recover=1 where the driver can: the core reset, every submission given up as done, and the GPU waited
+		 * for again from here; the waiter sees FAULTS one higher and knows its submission did not run) */
+		if (hakios_gpu_recover()) {
+			gGPUReported = false;
+		}
 	}
 	return false;
 }
 
-bool
-MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
+static uint64_t
+gpuTraceUS(void)
 {
-	uint32_t fence = surface->drawn;
+	uint64_t ns;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / 1000;
+}
+
+static void sourceLeaseFillCopyLocked(const struct minisurf_lease *, struct hkdt_record *);
+
+/* Caller holds gGPULock. This observes the completion word; it does NOT wait/reap/recover. */
+static void
+gpuTraceLocked(MiniIOSurface * surface, struct hkdt_record * r, const struct minisurf_lease *lease = NULL)
+{
+	if (!MiniDisplayTraceActive()) {
+		return;
+	}
+	if (r->begin_us == 0) {
+		r->begin_us = gpuTraceUS();
+	}
+	struct hkdt_gpu_data * d = &r->data.gpu;
+	r->flags &= ~HKDT_GPU_READY;
+	if (surface != NULL) {
+		d->object_id = surface->diagObjectID;
+		d->sid = surface->sid;
+		d->ref_generation = surface->diagRefGeneration;
+		d->write_generation = surface->diagWriteGeneration;
+		d->drawn = surface->drawn;
+		d->write_fence = surface->diagWriteFence;
+		d->seed = __atomic_load_n(&surface->shared()->seed, __ATOMIC_RELAXED);
+		if (r->type == HKDT_ENQUEUE) {
+			surface->diagWatched = true;
+		}
+	}
+	if (hakios_gpu_snapshot(&d->submitted, &d->completed, &d->faults)) {
+		r->flags |= HKDT_GPU_READY;
+	}
+	if (lease) sourceLeaseFillCopyLocked(lease, r);
+	r->end_us = gpuTraceUS();
+	MiniDisplayTraceAppend(r);
+}
+
+void
+MiniIOSurfaceTrace(MiniIOSurface * surface, struct hkdt_record * r, const struct minisurf_lease *lease)
+{
+	if (!MiniDisplayTraceActive()) {
+		return;
+	}
+	if (r->begin_us == 0) {
+		r->begin_us = gpuTraceUS();
+	}
+	if (gGPULock != NULL) {
+		IOLockLock(gGPULock);
+		gpuTraceLocked(surface, r, lease);
+		IOLockUnlock(gGPULock);
+	} else {
+		r->flags &= ~HKDT_GPU_READY;
+		if (surface != NULL) {
+			r->data.gpu.object_id = surface->diagObjectID;
+			r->data.gpu.sid = surface->sid;
+		}
+		r->end_us = gpuTraceUS();
+		MiniDisplayTraceAppend(r); /* GPU state explicitly unknown */
+	}
+}
+
+void
+MiniIOSurfaceGPUSnapshot(MiniIOSurface * surface, struct minisurf_gpu_snapshot * out)
+{
+	bzero(out, sizeof(*out));
+	if (gGPULock == NULL) {
+		return;
+	}
+	IOLockLock(gGPULock);
+	out->drawn = surface != NULL ? surface->drawn : 0;
+	out->ready = hakios_gpu_snapshot(&out->submitted, &out->completed, &out->faults);
+	IOLockUnlock(gGPULock);
+}
+
+bool
+MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds, uint32_t swap, uint32_t layer)
+{
+	uint32_t fence = surface->drawn; /* preserve the original target selection; do not silently fix it */
 	bool done = true;
+	struct hkdt_record trace = {};
+	trace.type = HKDT_WAIT_BEGIN;
+	trace.data.gpu.swap = swap;
+	trace.data.gpu.layer = layer;
+	trace.data.gpu.target = fence; /* exact value passed to gpuWait, not a preceding diagnostic snapshot */
+	trace.data.gpu.aux[0] = (uint32_t) milliseconds;
 
 	if (fence != 0 && gGPULock != NULL) {
 		IOLockLock(gGPULock);
+		gpuTraceLocked(surface, &trace);
 		done = !hakios_gpu_ready() || gpuWait(fence, milliseconds);
+		trace.type = HKDT_WAIT_END;
+		trace.begin_us = trace.end_us = 0;
+		trace.flags = done ? HKDT_WAIT_OK : 0;
+		gpuTraceLocked(surface, &trace);
 		IOLockUnlock(gGPULock);
+	} else {
+		trace.flags = HKDT_WAIT_SKIPPED;
+		MiniIOSurfaceTrace(surface, &trace);
+		trace.type = HKDT_WAIT_END;
+		trace.begin_us = trace.end_us = 0;
+		trace.flags = HKDT_WAIT_SKIPPED | HKDT_WAIT_OK;
+		MiniIOSurfaceTrace(surface, &trace);
 	}
 	return done;
 }
@@ -331,6 +441,7 @@ HakiosGPUStart(void)
 
 	gGPUCached = PE_parse_boot_argn("gpu_cached", &cached, sizeof(cached)) && cached != 0;
 	gGPULock = IOLockAlloc();
+	if (MiniSurfaceLeaseEnabled()) IOLog("sourcelease: kernel backing ownership enabled; exact write fence, no global idle\n");
 	gpu = OSTypeAlloc(HakiosGPU);
 	if (gpu == NULL || provider == NULL || !gpu->init() || !gpu->attach(provider)) {
 		OSSafeReleaseNULL(gpu);
@@ -355,7 +466,249 @@ HakiosGPUStop(void)
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
+/* Boot-arg fb_source_lease=1: experimental source ownership only; DPU/scanout untouched. */
+static TUNABLE(uint32_t, gSourceLease, "fb_source_lease", 0);
+/* Boot-arg fb_lease_hold_ms=N: stress-only delay while a completed source lease is held (0 to 100 ms). */
+static TUNABLE(uint32_t, gLeaseHoldMS, "fb_lease_hold_ms", 0);
+
+struct source_backing {
+	struct source_backing *next;
+	IOMemoryDescriptor *memory; /* retained, even after a BO handle closes */
+	uint64_t offset, bytes;
+	uint64_t *pages; /* sorted physical 4K page addresses; compare contents, never only a hash */
+	uint32_t count, references;
+	bool external, watched;
+	struct hksl_state state;
+};
+static struct source_backing *gSourceBackings;
+static uint64_t gSourceIdentity, gLeaseSerial;
+static uint32_t gSourceBackingCount;
+static struct { uint64_t acquired, released, invalid, failed, blocked, allowed, timeouts, aborted, alias_refused, active; } gLeaseStats;
+
+bool MiniSurfaceLeaseEnabled(void) { return gSourceLease == 1; }
+
+/* gGPULock held. All imported surface/userptr mappings, including deferred retirement,
+ * participate. Exact aliases of a kernel surface share state; partial aliases and
+ * external/userptr aliases of a kernel surface are REFUSED, never silently untracked. */
+static struct source_backing *
+sourceBackingGet(IOMemoryDescriptor *memory, uint64_t offset, uint64_t bytes, bool external)
+{
+	if (!MiniSurfaceLeaseEnabled()) return NULL;
+	if (!bytes || (offset & 4095) || (bytes & 4095) || bytes > GPU_BUFFER_MAX ||
+	    offset > memory->getLength() || bytes > memory->getLength() - offset) return NULL;
+	for (struct source_backing *b = gSourceBackings; b; b = b->next) {
+		if (b->memory == memory && b->offset == offset && b->bytes == bytes && b->external == external) {
+			if (b->references == UINT32_MAX) return NULL;
+			b->references++;
+			return b;
+		}
+	}
+	uint32_t count = (uint32_t)(bytes / 4096);
+	uint64_t *pages = IONew(uint64_t, count);
+	if (!pages) return NULL;
+	for (uint32_t i = 0; i < count; i++) {
+		IOByteCount length = 0;
+		uint64_t pa = memory->getPhysicalSegment(offset + (uint64_t)i * 4096, &length, kIOMemoryMapperNone);
+		if (!pa || (pa & 4095) || length < 4096) { IODelete(pages, uint64_t, count); return NULL; }
+		pages[i] = pa;
+	}
+	hksl_sort(pages, count);
+	for (uint32_t i = 1; i < count; i++) {
+		if (pages[i] == pages[i-1]) { IODelete(pages, uint64_t, count); return NULL; }
+	}
+	for (struct source_backing *b = gSourceBackings; b; b = b->next) {
+		if (!hksl_overlap(pages, count, b->pages, b->count)) continue;
+		bool exact = b->count == count && b->external == external && !memcmp(pages, b->pages, (size_t)count * sizeof(*pages));
+		/* External/external aliases may remain separate: neither can become a display
+		 * lease. A later kernel-owned import overlapping EITHER is refused. */
+		if (!exact && external && b->external) continue;
+		IODelete(pages, uint64_t, count);
+		if (!exact || b->references == UINT32_MAX) {
+			if (!exact && ++gLeaseStats.alias_refused <= 8)
+				IOLog("sourcelease: refused overlapping backing=%llu external=%u existing_external=%u\n",
+				    b->state.identity, (unsigned)external, (unsigned)b->external);
+			return NULL;
+		}
+		b->references++;
+		return b;
+	}
+	if (gSourceBackingCount >= 1024) { IODelete(pages, uint64_t, count); return NULL; }
+	struct source_backing *b = IONewZero(struct source_backing, 1);
+	if (!b) { IODelete(pages, uint64_t, count); return NULL; }
+	b->memory = memory; memory->retain();
+	b->offset = offset; b->bytes = bytes; b->pages = pages; b->count = count;
+	b->references = 1; b->external = external; b->state.identity = ++gSourceIdentity;
+	b->next = gSourceBackings; gSourceBackings = b; gSourceBackingCount++;
+	return b;
+}
+
+static void
+sourceBackingDrop(struct source_backing *b)
+{
+	if (!b || --b->references) return;
+	/* A reader owns its own reference, so this must not be reached with readers. */
+	if (b->state.readers) { b->references = 1; b->state.poisoned = true; gLeaseStats.invalid++; return; }
+	struct source_backing **at = &gSourceBackings;
+	while (*at && *at != b) at = &(*at)->next;
+	if (*at != b) panic("source lease backing list corrupted");
+	*at = b->next; gSourceBackingCount--;
+	b->memory->release(); IODelete(b->pages, uint64_t, b->count); IODelete(b, struct source_backing, 1);
+}
+
+static void
+leaseTrace(uint32_t type, struct source_backing *b, const struct minisurf_lease *lease, uint32_t completed, uint32_t faults)
+{
+	struct hkdt_record r = {};
+	r.type = type;
+	r.flags = (type == HKDT_LEASE_ACQUIRE || type == HKDT_LEASE_READY) ? HKDT_GPU_READY : 0;
+	r.data.gpu.source_va = b->state.identity; /* lease events: stable backing ID, not a VA */
+	r.data.gpu.ref_generation = lease ? lease->ticket.generation : b->state.generation;
+	r.data.gpu.write_generation = b->state.generation;
+	r.data.gpu.write_fence = b->state.fence;
+	r.data.gpu.target = lease ? lease->ticket.fence : b->state.fence;
+	r.data.gpu.completed = completed; r.data.gpu.faults = faults;
+	r.data.gpu.aux[0] = b->state.readers;
+	if (lease) {
+		r.data.gpu.object_id = lease->object_id; r.data.gpu.sid = lease->surface->sid;
+		r.data.gpu.swap = lease->swap; r.data.gpu.layer = lease->layer;
+		r.data.gpu.destination_va = lease->serial; /* lease instance ID */
+	}
+	MiniDisplayTraceAppend(&r);
+}
+
+static void
+sourceLeaseFillCopyLocked(const struct minisurf_lease *lease, struct hkdt_record *r)
+{
+	const struct source_backing *b = (const struct source_backing *)lease->backing;
+	if (!b) return;
+	r->flags |= HKDT_LEASED_COPY;
+	r->data.gpu.source_va = lease->serial;
+	r->data.gpu.destination_va = b->state.identity;
+	r->data.gpu.ref_generation = lease->ticket.generation;
+	r->data.gpu.write_generation = b->state.generation;
+	r->data.gpu.drawn = lease->ticket.fence;
+	r->data.gpu.write_fence = b->state.fence;
+}
+
+bool
+MiniSurfaceLeaseAcquire(MiniIOSurface *s, uint32_t swap, uint32_t layer, struct minisurf_lease *lease)
+{
+	bzero(lease, sizeof(*lease));
+	if (!MiniSurfaceLeaseEnabled() || !s || s->client || !gGPULock) return false;
+	IOLockLock(gGPULock);
+	uint32_t submitted, completed, faults;
+	struct source_backing *b = NULL;
+	bool ok = hakios_gpu_snapshot(&submitted, &completed, &faults);
+	if (ok) b = sourceBackingGet(s->memory, PAGE_SIZE, round_page_64(s->info.allocSize), false);
+	/* Do not permanently arm an as-yet CPU-only surface on a failed acquisition. */
+	ok = b && b->state.fence != 0 && !b->state.poisoned && b->state.write_fault_epoch == faults &&
+	    MiniIOSurfaceLeaseArm(s) && hksl_acquire(&b->state, faults, &lease->ticket);
+	if (ok) {
+		b->watched = true;
+		s->retain(); s->memory->retain();
+		lease->surface = s; lease->memory = s->memory; lease->backing = b;
+		lease->object_id = s->diagObjectID; lease->pixels = s->pixels();
+		lease->seed = s->shared()->seed; lease->offset = s->info.offset; lease->bytes = s->info.allocSize;
+		lease->swap = swap; lease->layer = layer; lease->serial = ++gLeaseSerial;
+		gLeaseStats.acquired++; gLeaseStats.active++;
+		leaseTrace(HKDT_LEASE_ACQUIRE, b, lease, completed, faults);
+	} else {
+		sourceBackingDrop(b); gLeaseStats.failed++;
+	}
+	IOLockUnlock(gGPULock);
+	return ok;
+}
+
+static bool
+leaseValidateLocked(struct minisurf_lease *lease, bool requireCompleted)
+{
+	if (!lease->surface || !lease->backing) return false;
+	struct source_backing *b = (struct source_backing *)lease->backing;
+	MiniIOSurface *s = lease->surface;
+	uint32_t submitted, completed, faults;
+	bool ok = hakios_gpu_snapshot(&submitted, &completed, &faults) &&
+	    hksl_valid(&b->state, &lease->ticket, faults) && s->diagObjectID == lease->object_id &&
+	    s->memory == lease->memory && s->client == NULL && s->pixels() == lease->pixels &&
+	    s->info.offset == lease->offset && s->info.allocSize == lease->bytes && s->shared()->seed == lease->seed &&
+	    (!requireCompleted || (lease->completed && hksl_complete(completed, lease->ticket.fence)));
+	if (!ok) {
+		gLeaseStats.invalid++; b->state.poisoned = true;
+		leaseTrace(HKDT_LEASE_INVALID, b, lease, 0, 0);
+	}
+	return ok;
+}
+
+bool
+MiniSurfaceLeaseWait(struct minisurf_lease *lease, uint32_t milliseconds)
+{
+	if (!lease->surface || milliseconds > 500) return false; /* never enter gpuWait recovery path */
+	IOLockLock(gGPULock);
+	bool ok = leaseValidateLocked(lease, false) && gpuWait(lease->ticket.fence, milliseconds);
+	lease->completed = ok;
+	ok = ok && leaseValidateLocked(lease, true);
+	if (ok) {
+		uint32_t submitted, completed, faults;
+		hakios_gpu_snapshot(&submitted, &completed, &faults);
+		leaseTrace(HKDT_LEASE_READY, (struct source_backing *)lease->backing, lease, completed, faults);
+	} else gLeaseStats.failed++;
+	IOLockUnlock(gGPULock);
+	if (!ok) return false;
+	/* The producer cleaned the source before its submit. After its exact write fence,
+	 * invalidate clean CPU copies only; NEVER clean stale CPU pixels onto GPU results.
+	 * Kernel-owned pixel storage is page-aligned and exclusively held by this lease. */
+	uintptr_t first = (uintptr_t)lease->surface->kpixels;
+	uint64_t bytes = round_page_64(lease->surface->info.allocSize);
+	__asm__ volatile("dsb sy" ::: "memory");
+	for (uintptr_t p = first; p < first + bytes; p += 64) __asm__ volatile("dc ivac, %0" :: "r"(p) : "memory");
+	__asm__ volatile("dsb sy" ::: "memory");
+	if (gLeaseHoldMS && gLeaseHoldMS <= 100) IOSleep(gLeaseHoldMS); /* explicit stress knob only; no GPU lock */
+	return MiniSurfaceLeaseValidate(lease);
+}
+
+bool
+MiniSurfaceLeaseValidate(struct minisurf_lease *lease)
+{
+	IOLockLock(gGPULock);
+	bool ok = leaseValidateLocked(lease, true);
+	IOLockUnlock(gGPULock);
+	return ok;
+}
+
+void
+MiniSurfaceLeaseRelease(struct minisurf_lease *lease)
+{
+	if (!lease->surface) return;
+	IOLockLock(gGPULock);
+	struct source_backing *b = (struct source_backing *)lease->backing;
+	MiniIOSurface *s = lease->surface;
+	IOBufferMemoryDescriptor *memory = lease->memory;
+	uint32_t submitted=0, completed=0, faults=0;
+	hakios_gpu_snapshot(&submitted, &completed, &faults);
+	if (!hksl_release(&b->state, &lease->ticket)) { gLeaseStats.invalid++; b->state.poisoned = true; }
+	leaseTrace(HKDT_LEASE_RELEASE, b, lease, completed, faults);
+	gLeaseStats.released++; gLeaseStats.active--;
+	IOLockWakeup(gGPULock, &gSourceBackings, false);
+	sourceBackingDrop(b);
+	bzero(lease, sizeof(*lease));
+	IOLockUnlock(gGPULock);
+	memory->release(); s->release();
+}
+
+void
+MiniSurfaceLeaseReport(void)
+{
+	if (!MiniSurfaceLeaseEnabled() || !gGPULock) return;
+	IOLockLock(gGPULock);
+	IOLog("sourcelease: acquired=%llu released=%llu active=%llu invalid=%llu failed=%llu blocked=%llu allowed=%llu timeouts=%llu aborted=%llu alias_refused=%llu backings=%u\n",
+	    gLeaseStats.acquired,gLeaseStats.released,gLeaseStats.active,gLeaseStats.invalid,gLeaseStats.failed,
+	    gLeaseStats.blocked,gLeaseStats.allowed,gLeaseStats.timeouts,gLeaseStats.aborted,gLeaseStats.alias_refused,gSourceBackingCount);
+	IOLockUnlock(gGPULock);
+}
+
+static uint64_t gBufferSerial;
 struct gpu_buffer {
+	uint64_t                       serial; /* handle ABA protection across producer sleeps */
+	struct source_backing *         backing;
 	IOMemoryDescriptor *            memory;         /* NULL: this handle is free */
 	uint8_t *                       kernel;         /* where it is in the kernel */
 	MiniIOSurface *                 surface;        /* whose memory it is, when not its own */
@@ -377,6 +730,7 @@ struct gpu_buffer {
  * frame.)
  */
 struct gpu_left {
+	struct source_backing *         backing;
 	IOMemoryDescriptor *            memory;
 	MiniIOSurface *                 surface;
 	bool                            client;
@@ -384,6 +738,48 @@ struct gpu_left {
 	uint32_t                        fence, flags;
 };
 #define GPU_LEFT                64
+#define GPU_DEFERRED_MAX        64
+
+struct gpu_deferred_drop {
+	IOMemoryDescriptor *            memory[GPU_DEFERRED_MAX];
+	MiniIOSurface *                 surface[GPU_DEFERRED_MAX];
+	uint32_t                        mem_count;
+	uint32_t                        surf_count;
+};
+
+static inline void
+gpu_defer_memory(struct gpu_deferred_drop * d, IOMemoryDescriptor * m)
+{
+	if (m == NULL) return;
+	if (d != NULL && d->mem_count < GPU_DEFERRED_MAX) {
+		d->memory[d->mem_count++] = m;
+	} else {
+		m->release();
+	}
+}
+
+static inline void
+gpu_defer_surface(struct gpu_deferred_drop * d, MiniIOSurface * s)
+{
+	if (s == NULL) return;
+	if (d != NULL && d->surf_count < GPU_DEFERRED_MAX) {
+		d->surface[d->surf_count++] = s;
+	} else {
+		MiniIOSurfaceDrop(s);
+	}
+}
+
+static inline void
+gpu_drain_deferred(struct gpu_deferred_drop * d)
+{
+	for (uint32_t i = 0; i < d->mem_count; i++) {
+		d->memory[i]->release();
+	}
+	for (uint32_t i = 0; i < d->surf_count; i++) {
+		MiniIOSurfaceDrop(d->surface[i]);
+	}
+	d->mem_count = d->surf_count = 0;
+}
 
 /*
  * A buffer of the program's own given back, and done with: kept, memory and place in the GPU's
@@ -428,10 +824,10 @@ class HakiosGPUUserClient : public IOUserClient
 
 	struct gpu_buffer * buffer(uint32_t handle);
 	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle);
-	void freeBuffer(struct gpu_buffer * b);
+	void freeBuffer(struct gpu_buffer * b, struct gpu_deferred_drop * drop = NULL);
 	bool keep(IOMemoryDescriptor * memory, uint8_t * kernel, uint64_t address, uint64_t size, uint32_t flags);
-	void dropKept(struct gpu_kept * k);
-	void reap(void);
+	void dropKept(struct gpu_kept * k, struct gpu_deferred_drop * drop = NULL);
+	void reap(struct gpu_deferred_drop * drop = NULL);
 	IOReturn gemNew(struct msm_gem_new * request);
 	IOReturn surfaceBuffer(struct hakios_surface * request);
 	IOReturn userBuffer(struct hakios_user_memory * request);
@@ -477,7 +873,7 @@ HakiosGPUUserClient::start(IOService * provider)
  * written, and must not be somebody else's by then.
  */
 void
-HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
+HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot, struct gpu_deferred_drop * drop)
 {
 	/*
 	 * gpuWait() below lets go of the lock: take the buffer out of its handle first and work on a copy, so that
@@ -487,6 +883,7 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
 	struct gpu_buffer * b = &saved;
 
 	slot->memory = NULL;
+	slot->backing = NULL;
 	slot->surface = NULL;
 	slot->client = false;
 	fBufferCount--;
@@ -500,6 +897,7 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
 	if (busy && fLeftCount < GPU_LEFT) {
 		struct gpu_left * left = &fLeft[fLeftCount++];
 
+		left->backing = b->backing;
 		left->memory = b->memory;
 		left->surface = b->surface;
 		left->client = b->client;
@@ -526,18 +924,15 @@ HakiosGPUUserClient::freeBuffer(struct gpu_buffer * slot)
 			hakios_gpu_unmap(b->address, b->size);
 			hakios_gpu_address_free(b->address, b->size);
 		}
-		if (b->memory != NULL) {
-			b->memory->release();
-		}
-		if (b->surface != NULL) {
-			MiniIOSurfaceDrop(b->surface);
-		}
+		if (!busy) sourceBackingDrop(b->backing); /* busy exceptional retirement stays pinned, as before */
+		gpu_defer_memory(drop, b->memory);
+		gpu_defer_surface(drop, b->surface);
 	}
 }
 
 /* The buffers that were given back early and that the GPU is done with now: freed. With the lock held. */
 void
-HakiosGPUUserClient::reap(void)
+HakiosGPUUserClient::reap(struct gpu_deferred_drop * drop)
 {
 	for (uint32_t i = 0; i < fLeftCount;) {
 		struct gpu_left * left = &fLeft[i];
@@ -553,12 +948,9 @@ HakiosGPUUserClient::reap(void)
 			hakios_gpu_unmap(left->address, left->size);
 			hakios_gpu_address_free(left->address, left->size);
 		}
-		if (left->memory != NULL) {
-			left->memory->release();
-		}
-		if (left->surface != NULL) {
-			MiniIOSurfaceDrop(left->surface);
-		}
+		sourceBackingDrop(left->backing);
+		gpu_defer_memory(drop, left->memory);
+		gpu_defer_surface(drop, left->surface);
 		*left = fLeft[--fLeftCount];
 	}
 }
@@ -652,6 +1044,8 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 		IOLog("HakiosGPU: a buffer of %llu bytes cannot be entered into the GPU's address space\n", size);
 		return NULL;
 	}
+	b->serial = ++gBufferSerial;
+	b->backing = NULL;
 	b->size = size;
 	b->flags = flags;
 	b->seed = 0;
@@ -667,7 +1061,7 @@ HakiosGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint6
 
 /* With the lock held. */
 void
-HakiosGPUUserClient::dropKept(struct gpu_kept * k)
+HakiosGPUUserClient::dropKept(struct gpu_kept * k, struct gpu_deferred_drop * drop)
 {
 	if (k->memory == NULL) {
 		return;
@@ -676,9 +1070,10 @@ HakiosGPUUserClient::dropKept(struct gpu_kept * k)
 		hakios_gpu_unmap(k->address, k->size);
 		hakios_gpu_address_free(k->address, k->size);
 	}
-	k->memory->release();
+	IOMemoryDescriptor * mem = k->memory;
 	k->memory = NULL;
 	fKeptBytes -= k->size;
+	gpu_defer_memory(drop, mem);
 }
 
 /* With the lock held, the GPU done with the buffer: kept if it is worth it (those kept longest make way). */
@@ -727,10 +1122,10 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 	if (size == 0 || size > GPU_BUFFER_MAX) {
 		return kIOReturnBadArgument;
 	}
-	/* one kept of this size and kind, if there is one (the one kept last: likeliest still in the caches' way) */
+	/* one kept of this size (up to 1.25x larger) and kind, preferring smallest fit then most recently kept */
 	IOLockLock(gGPULock);
 	struct gpu_kept * found = NULL;
-	uint64_t old;
+	uint64_t old, max_size = size + (size >> 2);
 
 	nanoseconds_to_absolutetime(GPU_KEPT_SECONDS * NSEC_PER_SEC, &old);
 	for (uint32_t i = 0; i < GPU_KEPT; i++) {
@@ -740,7 +1135,8 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 			dropKept(k);
 		}
 
-		if (k->memory != NULL && k->size == size && k->flags == request->flags && (found == NULL || k->since > found->since)) {
+		if (k->memory != NULL && k->size >= size && k->size <= max_size && k->flags == request->flags &&
+		    (found == NULL || k->size < found->size || (k->size == found->size && k->since > found->since))) {
 			found = k;
 		}
 	}
@@ -750,6 +1146,7 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 		if (fBuffers[h].memory == NULL) {
 			b = &fBuffers[h];
 			bzero(b, sizeof(*b));
+			b->serial = ++gBufferSerial;
 			b->memory = found->memory;
 			b->kernel = found->kernel;
 			b->address = found->address;
@@ -757,10 +1154,10 @@ HakiosGPUUserClient::gemNew(struct msm_gem_new * request)
 			b->flags = found->flags;
 			fNextBuffer = h + 1;
 			fBufferCount++;
-			fBufferBytes += size;
+			fBufferBytes += found->size;
 			request->handle = h + 1;
 			found->memory = NULL;
-			fKeptBytes -= size;
+			fKeptBytes -= found->size;
 			gGPUStat.given_again++;
 			IOLockUnlock(gGPULock);
 			if (gGPUKeep == 2) {
@@ -853,11 +1250,18 @@ HakiosGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 	if (b != NULL) {
 		memory->release();
 		MiniIOSurfaceDrop(s);
-	} else if ((b = newBuffer(s->memory, PAGE_SIZE, size, 0, &request->handle)) != NULL) {
-		b->memory = memory;
-		b->kernel = s->kbase + PAGE_SIZE;
-		b->surface = s;
-		gGPUStat.surfaces++;
+	} else {
+		struct source_backing *backing = sourceBackingGet(s->memory, PAGE_SIZE, size, false);
+		if (!MiniSurfaceLeaseEnabled() || backing != NULL) {
+			b = newBuffer(s->memory, PAGE_SIZE, size, 0, &request->handle);
+		}
+		if (b != NULL) {
+			b->backing = backing;
+			b->memory = memory;
+			b->kernel = s->kbase + PAGE_SIZE;
+			b->surface = s;
+			gGPUStat.surfaces++;
+		} else sourceBackingDrop(backing);
 	}
 	gGPUStat.taking += mach_absolute_time() - began;
 	IOLockUnlock(gGPULock);
@@ -920,14 +1324,17 @@ HakiosGPUUserClient::userBuffer(struct hakios_user_memory * request)
 		return kIOReturnVMError;
 	}
 	IOLockLock(gGPULock);
-	b = newBuffer(memory, 0, request->size, request->flags, &request->handle);
+	struct source_backing *backing = sourceBackingGet(memory, 0, request->size, true);
+	b = (!MiniSurfaceLeaseEnabled() || backing != NULL) ?
+	    newBuffer(memory, 0, request->size, request->flags, &request->handle) : NULL;
 	if (b != NULL) {
+		b->backing = backing;
 		b->memory = memory;             /* (its pages unwired as it goes: IOGeneralMemoryDescriptor::free) */
 		b->kernel = NULL;
 		b->client = true;
 		b->seen = true;
 		gGPUStat.surfaces++;
-	}
+	} else sourceBackingDrop(backing);
 	gGPUStat.taking += mach_absolute_time() - began;
 	IOLockUnlock(gGPULock);
 	if (b == NULL) {
@@ -972,9 +1379,12 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 {
 	struct msm_gem_submit_bo * bos = NULL;
 	struct msm_gem_submit_cmd * cmds = NULL;
+	uint64_t *serials = NULL;
 	uint64_t addresses[GPU_SUBMIT_CMDS];
 	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
-	uint64_t began, nanos, again;
+	uint64_t began, nanos, again, traceSubmitAt;
+	uint32_t sourceSubmitEpoch = 0;
+	struct gpu_deferred_drop drops = {};
 	IOReturn ret = kIOReturnBadArgument;
 
 	if (request->nr_cmds == 0 || request->nr_cmds > GPU_SUBMIT_CMDS || request->nr_bos == 0 || request->nr_bos > GPU_SUBMIT_BOS) {
@@ -983,7 +1393,8 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	}
 	bos = IONew(struct msm_gem_submit_bo, request->nr_bos);
 	cmds = IONew(struct msm_gem_submit_cmd, request->nr_cmds);
-	if (bos == NULL || cmds == NULL) {
+	if (MiniSurfaceLeaseEnabled()) serials = IONew(uint64_t, request->nr_bos);
+	if (bos == NULL || cmds == NULL || (MiniSurfaceLeaseEnabled() && serials == NULL)) {
 		ret = kIOReturnNoMemory;
 		goto out;
 	}
@@ -993,6 +1404,47 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		goto out;
 	}
 	IOLockLock(gGPULock);
+	if (MiniSurfaceLeaseEnabled()) {
+		uint64_t deadline;
+		bool waited = false;
+		clock_interval_to_deadline(1000, NSEC_PER_MSEC, &deadline);
+		for (uint32_t i = 0; i < request->nr_bos; i++) {
+			struct gpu_buffer *b = buffer(bos[i].handle);
+			if (!b) { IOLockUnlock(gGPULock); goto out; }
+			serials[i] = b->serial;
+		}
+		for (;;) {
+			struct source_backing *blocked = NULL;
+			for (uint32_t i = 0; i < request->nr_bos; i++) {
+				struct gpu_buffer *b = buffer(bos[i].handle);
+				if (!b || b->serial != serials[i] || (b->backing && b->backing->state.poisoned)) {
+					IOLockUnlock(gGPULock); goto out;
+				}
+				if (b->backing && b->backing->state.readers) blocked = b->backing;
+			}
+			if (!hakios_gpu_ready()) { IOLockUnlock(gGPULock); ret = kIOReturnNotReady; goto out; }
+			if (!blocked) break;
+			gLeaseStats.blocked++;
+			leaseTrace(HKDT_REUSE_BLOCKED, blocked, NULL, 0, 0);
+			/* Atomically releases the GPU lock. Fence polling/waiter/release stay runnable.
+			 * No cache maintenance, ring write, or generation advance has happened yet. */
+			int sleepResult = IOLockSleepDeadline(gGPULock, &gSourceBackings, deadline, THREAD_ABORTSAFE);
+			if (sleepResult != THREAD_AWAKENED) {
+				if (sleepResult == THREAD_TIMED_OUT) gLeaseStats.timeouts++; else gLeaseStats.aborted++;
+				IOLockUnlock(gGPULock);
+				ret = sleepResult == THREAD_TIMED_OUT ? kIOReturnTimeout : kIOReturnAborted;
+				goto out;
+			}
+			waited = true; /* handles are looked up and serials checked again after every wake */
+		}
+		if (waited) {
+			gLeaseStats.allowed++;
+			for (uint32_t i = 0; i < request->nr_bos; i++) {
+				struct gpu_buffer *b = buffer(bos[i].handle);
+				if (b->backing && b->backing->watched) leaseTrace(HKDT_REUSE_ALLOWED, b->backing, NULL, 0, 0);
+			}
+		}
+	}
 	/*
 	 * The GPU reads memory and writes memory. What this processor's cache holds of an IOSurface
 	 * (somebody has written it, or has read it, as the display's driver does, and the GPU is to
@@ -1015,7 +1467,8 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		if (b->surface != NULL) {
 			uint32_t seed = b->surface->shared()->seed;
 
-			if (seed == b->seed && !b->seen && began - b->pushed < again) {
+			if (seed == b->seed && !b->seen &&
+			    ((gGPULazyClean != 0 && b->pushed != 0) || began - b->pushed < again)) {
 				continue;
 			}
 			b->seed = seed;
@@ -1060,6 +1513,13 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		addresses[count] = b->address + cmds[i].submit_offset;
 		words[count++] = cmds[i].size / 4;
 	}
+	if (MiniSurfaceLeaseEnabled()) {
+		uint32_t submitted, completed;
+		if (!hakios_gpu_snapshot(&submitted, &completed, &sourceSubmitEpoch)) {
+			IOLockUnlock(gGPULock); ret = kIOReturnNotReady; goto out;
+		}
+	}
+	traceSubmitAt = MiniDisplayTraceActive() ? gpuTraceUS() : 0;
 	request->fence = hakios_gpu_submit(addresses, words, count);
 	if (gpu_log && request->fence != 0) {
 		/* "tl: Q FENCE at US: N buffers, B of 4 MB or more, W words of commands": what was given (tl: q: what it took) */
@@ -1091,12 +1551,55 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 
 		if (b != NULL) {
 			b->fence = request->fence;
+			if (b->backing != NULL) {
+				bool newWrite = (bos[i].flags & 2) && b->backing->state.fence != request->fence;
+				if (!hksl_reference(&b->backing->state, request->fence, (bos[i].flags & 2) != 0, sourceSubmitEpoch)) {
+					/* Should be impossible: producer check through ring submit holds this same lock. */
+					b->backing->state.poisoned = true; gLeaseStats.invalid++;
+				}
+				if (newWrite && b->backing->watched) leaseTrace(HKDT_LEASE_WRITE_SUBMIT, b->backing, NULL, 0, 0);
+			}
 			if (b->surface != NULL) {
 				b->surface->drawn = request->fence;
+				if (MiniDisplayTraceEnabled()) {
+					MiniIOSurface * s = b->surface;
+					if (s->diagRefFence != request->fence) {
+						s->diagRefGeneration++;
+						s->diagRefFence = request->fence;
+						s->diagSubmitFlags = 0;
+					}
+					s->diagSubmitFlags |= bos[i].flags;
+					/* Linux MSM_SUBMIT_BO_WRITE=0x2: permitted/declared write, not proof that bytes changed. */
+					if ((bos[i].flags & 2) && s->diagWriteFence != request->fence) {
+						s->diagWriteGeneration++;
+						s->diagWriteFence = request->fence;
+					}
+				}
+				if (gpu_log) {
+					uint64_t ns;
+					absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+					hakios_tl("fbdiag: submit t=%llu sid=%u fence=%u flags=0x%x\n",
+					    ns / 1000, b->surface->sid, request->fence, bos[i].flags);
+				}
 			}
 		}
 	}
-	reap();
+	/* Publish one record per watched object AFTER all BO aliases contributed flags/generations. */
+	for (uint32_t i = 0; MiniDisplayTraceActive() && request->fence != 0 && i < request->nr_bos; i++) {
+		struct gpu_buffer * b = buffer(bos[i].handle);
+		MiniIOSurface * s = b != NULL ? b->surface : NULL;
+		if (s != NULL && s->diagWatched && s->diagTraceFence != request->fence) {
+			s->diagTraceFence = request->fence;
+			struct hkdt_record trace = {};
+			trace.type = HKDT_GPU_REF;
+			trace.begin_us = traceSubmitAt;
+			trace.data.gpu.target = request->fence;
+			trace.data.gpu.source_va = (uint64_t) (uintptr_t) s->pixels();
+			trace.data.gpu.aux[0] = s->diagSubmitFlags;
+			gpuTraceLocked(s, &trace);
+		}
+	}
+	reap(&drops);
 	if (request->fence == 0 && !gGPUReported) {
 		gGPUReported = true;
 		hakios_gpu_report("the ring is full");
@@ -1139,8 +1642,10 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		bzero(&gGPUStat, sizeof(gGPUStat));
 	}
 	IOLockUnlock(gGPULock);
+	gpu_drain_deferred(&drops);
 	ret = request->fence != 0 ? kIOReturnSuccess : kIOReturnTimeout;
 out:
+	if (serials != NULL) IODelete(serials, uint64_t, request->nr_bos);
 	if (bos != NULL) {
 		IODelete(bos, struct msm_gem_submit_bo, request->nr_bos);
 	}
@@ -1291,17 +1796,20 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 			copyout(&zero, (user_addr_t) r.query.data, sizeof(zero));
 		}
 		break;
-	case kDrmGemClose:
+	case kDrmGemClose: {
+		struct gpu_deferred_drop drops = {};
 		IOLockLock(gGPULock);
 		b = buffer(r.close.handle);
 		if (b == NULL) {
 			ret = kIOReturnBadArgument;
 		} else {
-			freeBuffer(b);
-			reap();
+			freeBuffer(b, &drops);
+			reap(&drops);
 		}
 		IOLockUnlock(gGPULock);
+		gpu_drain_deferred(&drops);
 		break;
+	}
 	case kHakiosSurface:
 		ret = surfaceBuffer(&r.surface);
 		break;

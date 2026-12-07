@@ -42,8 +42,27 @@ void hakios_virtio_input_init(void) {}
 void hakios_goodix_init(void) {}
 #endif
 
+#ifndef HAKIOS_RMI4
+void hakios_rmi4_init(void) {}
+#endif
+
+#ifndef HAKIOS_DSIBL
+void hakios_dsibl_init(void) {}
+#endif
+
+#ifndef HAKIOS_FG8998
+void hakios_fg8998_init(void) {}
+#endif
+
 #ifndef HAKIOS_BUTTONS
 void hakios_buttons_init(void) {}
+#endif
+
+#ifndef HAKIOS_SLIDER_FAJITA
+void hakios_slider_init(void) {}
+void hakios_slider_stop(void) {}
+void hakios_slider_quiesce(void) {}
+uint32_t hakios_slider_restore_after_stop(void) { return 0; }
 #endif
 
 #ifndef HAKIOS_UFS
@@ -70,12 +89,14 @@ void hakios_battery_report(__unused const struct hakios_battery_state *state) {}
 void hakios_cpufreq_init(void) {}
 void hakios_ddr_quiesce(void) {}
 #endif
+void hakios_cpufreq_boost(void) {}
 
 #ifndef HAKIOS_ADRENO
 void hakios_adreno_init(void) {}
 void hakios_adreno_quiesce(void) {}
 void hakios_adreno_stop(void) {}
 void hakios_adreno_minute(void) {}
+void hakios_gpu_boost(void) {}
 #endif
 
 #ifndef HAKIOS_WIFI
@@ -86,7 +107,22 @@ errno_t hakios_apple80211_ioctl(__unused u_long command, __unused void *data) { 
 void HakiosWLANStart(__unused const char *interface, __unused const uint8_t *address) {}
 #endif
 
-#ifndef HAKIOS_ADSP
+#ifndef HAKIOS_AUDIO_SDM845
+void hakios_audio_sdm845_init(void) {}
+#endif
+
+#ifndef HAKIOS_ADSP_SDM845
+void hakios_audio_adsp_init(void) {}
+int hakios_audio_adsp_stop(void) { return 0; }
+uint32_t hakios_audio_adsp_panic(void) { return 0; }
+#endif
+
+#ifndef HAKIOS_CAMERA_IMX371
+int hakios_camera_imx371_stop(void) { return 0; }
+uint32_t hakios_camera_imx371_panic(void) { return 0; }
+#endif
+
+#if !defined(HAKIOS_ADSP) && !defined(HAKIOS_ADSP845)
 void hakios_adsp_init(void) {}
 void hakios_adsp_stop(void) {}
 void hakios_adsp_quiesce(void) {}
@@ -122,18 +158,18 @@ void hakios_mic_dsp_down(void) {}
 void hakios_mic_quiesce(void) {}
 #endif
 
-#ifndef HAKIOS_HAPTIC
+#if !defined(HAKIOS_HAPTIC) && !defined(HAKIOS_HAPTIC8998)
 void hakios_haptic_init(void) {}
 void hakios_haptic_quiesce(void) {}
 void hakios_haptic_pretend(__unused uint32_t peak) {}
 #endif
 
-#ifndef HAKIOS_TORCH
+#if !defined(HAKIOS_TORCH) && !defined(HAKIOS_TORCH8998)
 void hakios_torch_init(void) {}
 void hakios_torch_quiesce(void) {}
 #endif
 
-#ifndef HAKIOS_CAMERA
+#if !defined(HAKIOS_CAMERA) && !defined(HAKIOS_CAMERA845)
 void hakios_camera_init(void) {}
 void hakios_camera_quiesce(void) {}
 #endif

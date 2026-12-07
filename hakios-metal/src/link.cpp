@@ -122,8 +122,18 @@ bool link(const Stage& vs, const Stage& fs, Linkage* out, std::string* why) {
         }
         int k = findOutput(vs, in.slot);
         if (k < 0) {
-            return refuse(why, "the fragment stage reads varying slot " + std::to_string(in.slot) + " (" + slotName(in.slot) +
-                                   "), which the vertex stage does not write");
+            // Align with Mesa ir3_link_shaders & Apple Metal: an FS varying not written by VS
+            // is bound to kRegidNone with VPC hardware zero-interpolation (INTERP_ZERO) instead
+            // of refusing pipeline creation (which aborts backboardd on Control Center shaders).
+            if (!linkAdd(l, in.slot, a6xx::kRegidNone, in.compmask, in.inloc)) {
+                return refuse(why, "the link holds " + std::to_string(kMaxStageOutputs) + " entries and the fragment stage reads more varyings than that");
+            }
+            for (uint32_t c = 0; c < lastBit(in.compmask); c++) {
+                if (((in.compmask >> c) & 1) == 0) continue;
+                uint32_t loc = in.inloc + c;
+                l.interpMode[loc / 16] |= kInterpZero << ((loc % 16) * 2);
+            }
+            continue;
         }
         if (!linkAdd(l, in.slot, vs.outputs[k].regid, in.compmask, in.inloc)) {
             return refuse(why, "the link holds " + std::to_string(kMaxStageOutputs) + " entries and the fragment stage reads more varyings than that");

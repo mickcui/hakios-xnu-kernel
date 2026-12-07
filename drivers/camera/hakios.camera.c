@@ -4268,6 +4268,24 @@ hakios_camera_init(void)
 	if (!PE_parse_boot_argn("cam", &level, sizeof(level)) || level == 0) {
 		return;
 	}
+	/* SDM845 must never enter the Redwood power, pin or ISP paths, even in fake mode. */
+	uint64_t midr = __builtin_arm_rsr64("MIDR_EL1");
+	uint32_t implementer = (midr >> 24) & 0xff, part = (midr >> 4) & 0xfff;
+	bool device_backend = false;
+#ifdef HAKIOS_CAMERA_IMX371
+	/* An exclusive device build must not fall back to another board's hardware. */
+	device_backend = true;
+#endif
+	if (device_backend || (implementer == 0x51 && (part == 0x802 || part == 0x803)) || PE_state.video.v_baseAddr == 0x9d400000UL) {
+		level = 0;
+#ifdef HAKIOS_CAMERA_SDM845
+		extern void hakios_camera_sdm845_init(void);
+		hakios_camera_sdm845_init();
+#else
+		say("camera: SDM845 refused; build CAMERA_SDM845 for read-only preflight\n");
+#endif
+		return;
+	}
 	level = level > 5 ? 5 : level;
 	uint32_t fake_n = 0;
 

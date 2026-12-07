@@ -170,7 +170,7 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 	}
 	t = &touch_queue[touch_tail++ % TOUCH_QUEUE];
 	t->time = mach_absolute_time();
-	if (from_driver) {
+	if (from_driver && type >= HAKIOS_TOUCH_DOWN && type <= HAKIOS_TOUCH_UP) {
 		touch_feel_add(type, finger, t->time);
 	}
 	if (latency_lines()) {
@@ -193,6 +193,10 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 void
 hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
 {
+	if (type == HAKIOS_TOUCH_DOWN || type == HAKIOS_TOUCH_MOVE) {
+		extern void hakios_gpu_boost(void);
+		hakios_gpu_boost();
+	}
 	touch_post(type, finger, x, y, true);
 }
 
@@ -284,8 +288,12 @@ hakios_input_init(void)
 	hakios_cpufreq_init();
 	hakios_virtio_input_init();
 	hakios_goodix_init();
+	hakios_rmi4_init();
 	hakios_buttons_init();
+	hakios_slider_init();
 	hakios_battery_init();
+	hakios_fg8998_init();
+	hakios_dsibl_init();
 	hakios_ufs_init();
 	hakios_net_init();
 	hakios_adreno_init();

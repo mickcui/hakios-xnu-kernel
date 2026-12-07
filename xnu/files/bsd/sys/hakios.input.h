@@ -22,6 +22,11 @@
 #define HAKIOS_TOUCH_UP        3       /* it has lifted (x, y: where it was last) */
 #define HAKIOS_BUTTON_DOWN     4       /* a hardware button; `finger` says which (HAKIOS_BUTTON_*), x and y are 0 */
 #define HAKIOS_BUTTON_UP       5
+#define HAKIOS_SLIDER_STATE    6       /* driver-only absolute position in finger; x and y are 0 */
+
+#define HAKIOS_SLIDER_SILENT   0
+#define HAKIOS_SLIDER_VIBRATE  1
+#define HAKIOS_SLIDER_RING     2
 
 #define HAKIOS_BUTTON_LOCK     1       /* the side button */
 #define HAKIOS_BUTTON_VOLUME_UP 2
@@ -41,7 +46,17 @@ void hakios_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y);
 void hakios_input_init(void);
 void hakios_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */
 void hakios_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix or FocalTech touch screen */
+void hakios_rmi4_init(void);           /* boot-arg touchscreen=1: Synaptics RMI4 touch screen (fajita) */
 void hakios_buttons_init(void);        /* boot-arg buttons=1: the phone's power and volume keys */
+void hakios_slider_init(void);         /* slider=1: fajita's three-position switch */
+void hakios_slider_stop(void);         /* sleepable: drain the poll before shutdown */
+void hakios_slider_quiesce(void);      /* panic: inhibit polling without waiting */
+uint32_t hakios_slider_restore_after_stop(void); /* CPUs parked: unresolved pin restore mask */
+void hakios_fg8998_init(void);         /* boot-arg fg8998=1: PMI8998 fuel gauge & 1 A USB charging (fajita) */
+void hakios_dsibl_init(void);          /* boot-arg dsibl=1: DSI0 panel backlight & Control Center brightness */
+extern int (*volatile hakios_pmic_reader)(uint16_t id, uint8_t reg, uint8_t *bytes, uint32_t count);
+void hakios_cpufreq_boost(void);
+void hakios_gpu_boost(void);
 void hakios_ufs_init(void);           /* ufs=2 to xnuloader: the phone's storage, read only, through the loader (ufs_shared_pa=) */
 void hakios_ufs_report(const char *when); /* where reading the storage has spent its time so far */
 bool hakios_ufs_dev(dev_t dev);           /* one of the storage's devices */
@@ -119,6 +134,7 @@ void hakios_gpu_to_memory(void *start, uint64_t size);
 uint32_t hakios_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
 bool hakios_gpu_done(uint32_t fence);
 uint32_t hakios_gpu_last(void);
+bool hakios_gpu_snapshot(uint32_t *submitted, uint32_t *completed, uint32_t *faults);
 void hakios_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
 void hakios_gpu_report(const char *why);
 void hakios_gpu_stop(void);

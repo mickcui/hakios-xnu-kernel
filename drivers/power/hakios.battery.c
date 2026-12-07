@@ -16,6 +16,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/hakios.input.h>
 #include <sys/sysctl.h>
+#include <sys/hakios.health.h>
 #include <sys/systm.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -60,7 +61,7 @@ hakios_battery_temperature(void)
 }
 
 SYSCTL_DECL(_kern_hakios);              /* the node is drivers/core/hakios.platform.c's: every driver hangs its sysctls there */
-SYSCTL_INT(_kern_hakios, OID_AUTO, battery_soc, CTLFLAG_RD | CTLFLAG_LOCKED,
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_soc, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
     &battery_soc_percent, 0, "battery state of charge, 0..100 percent, or -1 if unknown");
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_voltage_mv, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_voltage_mv, 0, "battery voltage in millivolts, or -1 if unknown");
@@ -68,9 +69,9 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, battery_current_ma, CTLFLAG_RD | CTLFLAG_LOCK
     &battery_current_ma, 0, "battery current in milliamps, positive while taking charge");
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_temperature_c, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_temperature_c, 0, "battery temperature reported by Qualcomm firmware, in Celsius");
-SYSCTL_INT(_kern_hakios, OID_AUTO, battery_present, CTLFLAG_RD | CTLFLAG_LOCKED,
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_present, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
     &battery_present, 0, "1 if Qualcomm firmware reports a battery");
-SYSCTL_INT(_kern_hakios, OID_AUTO, battery_charger_present, CTLFLAG_RD | CTLFLAG_LOCKED,
+SYSCTL_INT(_kern_hakios, OID_AUTO, battery_charger_present, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_KERN,
     &battery_charger_present, 0, "1 if Qualcomm firmware reports an attached charger");
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_charging, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_charging, 0, "1 while an attached charger is charging a non-full battery");
@@ -201,6 +202,7 @@ hakios_battery_report_gauge(const struct hakios_battery_state *b)
 void
 hakios_battery_gauge_unavailable(void)
 {
+	hakios_health_battery_invalidate();
 	battery_valid = 0;
 	battery_soc_percent = battery_voltage_mv = -1;
 	battery_temperature_c = -273;

@@ -42,6 +42,7 @@ extern void hakios_tl(const char *format, ...) __printflike(1, 2);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
+extern void mi8_gpu_input_boost(void) __attribute__((weak));
 
 /* RPMh's sequencer (TCS 0 of the RSC): the audio DSP's and the modem's drivers write the same slots, so every request goes through this lock */
 extern lck_mtx_t hakios_rsc_lock;
@@ -1993,13 +1994,19 @@ static void
 goodix_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	unsigned idle = 0, idle_looks, int_pin;
-	uint32_t poll_us = 8000, latency = 0, reads = 0;
-	uint64_t before = 0, reading = 0;
+	uint32_t poll_us = 8000, active_poll_us = 2000, latency = 0, reads = 0;
+	bool custom_poll = false;
+	uint64_t before = 0, reading = 0, last_active_us = 0, last_report_us = 0;
 
-	PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us));
+	if (PE_parse_boot_argn("touch_poll_us", &poll_us, sizeof(poll_us))) {
+		custom_poll = true;
+	}
 	PE_parse_boot_argn("touch_lat", &latency, sizeof(latency));
 	if (poll_us < 250 || poll_us > 100000) {
 		poll_us = 8000;
+	}
+	if (custom_poll || active_poll_us > poll_us) {
+		active_poll_us = poll_us;
 	}
 	idle_looks = 16000 / poll_us;   /* a report read every 16 ms even with the line high, in case it is missed */
 
@@ -2023,7 +2030,8 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 		thread_terminate(current_thread());
 		return;
 	}
-	printf("goodix: %s touch screen ready; the interrupt line is looked at every %u us\n", chip_name(), poll_us);
+	printf("goodix: %s touch screen ready; polling %u us active / %u us idle\n",
+	    chip_name(), active_poll_us, poll_us);
 	{
 		uint32_t rate = 0;
 
@@ -2036,6 +2044,7 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			    done ? "acknowledged" : "NOT ACKNOWLEDGED");
 		}
 	}
+	last_report_us = micros_now();
 	for (unsigned tick = 1;; tick++) {
 		uint64_t looked = micros_now(), read_at;
 
@@ -2047,6 +2056,10 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 		 */
 		if (!gpio_get(int_pin) || chip_touching()) {
 			idle = 0;
+			last_active_us = looked;
+			if (mi8_gpu_input_boost != NULL) {
+				mi8_gpu_input_boost();
+			}
 			chip_poll();
 			read_at = micros_now();
 			reads++;
@@ -2061,13 +2074,15 @@ goodix_thread(__unused void *parameter, __unused wait_result_t result)
 			reading += micros_now() - looked;
 		}
 		before = looked;
-		if (tick % (60 * (1000000 / poll_us)) == 0 || tick == 8 * (1000000 / poll_us)) {
+		if (looked - last_report_us >= 60000000ULL) {
+			last_report_us = looked;
 			syna_say("%s: so far %u reports in %u looks (%u bad), %u finger positions, the last at %u, %u; "
-			    "interrupt line %s; a report takes %llu us to read; the line looked at every %u us, reports %s a second\n",
+			    "interrupt line %s; a report takes %llu us to read; polling %u/%u us, reports %s a second\n",
 			    chip_name(), seen.reports, seen.polls, seen.bad, seen.touches, seen.last_x, seen.last_y,
-			    gpio_get(int_pin) ? "high" : "low", reads ? reading / reads : 0, poll_us, report_rate);
+			    gpio_get(int_pin) ? "high" : "low", reads ? reading / reads : 0, active_poll_us, poll_us, report_rate);
 		}
-		sleep_us(poll_us);
+		bool hot = chip_touching() || (last_active_us != 0 && looked - last_active_us < 150000ULL);
+		sleep_us(hot ? active_poll_us : poll_us);
 	}
 }
 

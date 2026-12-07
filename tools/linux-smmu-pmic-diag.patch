@@ -1,0 +1,404 @@
+--- a/drivers/soc/qcom/Kconfig
++++ b/drivers/soc/qcom/Kconfig
+@@ -3,6 +3,20 @@
+ # QCOM Soc drivers
+ #
+ menu "Qualcomm SoC drivers"
++
++config FAJITA_SMMU_PMIC_DIAG
++	bool "Fajita attended SMMU diagnostic PMIC temperature"
++	depends on SDM845_GCC_SMMU_DIAG && ARM_SMMU_SW_STATE && OF
++	depends on QCOM_SPMI_TEMP_ALARM=y && QCOM_SPMI_ADC5=y
++	depends on THERMAL=y && IIO=y
++	default n
++	help
++	  Boot-only smmu_ram_diag=1 on fajita permits PM8998 die ADC sampling
++	  writes using the existing conversion sequence, without alarm policy
++	  writes or IRQ mapping/request. Other channels are rejected. Errors
++	  latch until reboot; sampling configuration is NOT restored. Requires
++	  an attended session and physical cold boot recovery, not unattended
++	  hardware protection. Shared provider initialization is not isolated.
+ 
+ config QCOM_AOSS_QMP
+ 	tristate "Qualcomm AOSS Driver"
+--- a/drivers/soc/qcom/Makefile
++++ b/drivers/soc/qcom/Makefile
+@@ -1,4 +1,5 @@
+ # SPDX-License-Identifier: GPL-2.0
++obj-$(CONFIG_FAJITA_SMMU_PMIC_DIAG) += fajita-smmu-pmic-diag.o
+ CFLAGS_rpmh-rsc.o := -I$(src)
+ CFLAGS_qcom_aoss.o := -I$(src)
+ obj-$(CONFIG_QCOM_AOSS_QMP) +=	qcom_aoss.o
+--- a/drivers/iio/adc/qcom-spmi-adc5.c
++++ b/drivers/iio/adc/qcom-spmi-adc5.c
+@@ -19,6 +19,7 @@
+ #include <linux/property.h>
+ #include <linux/regmap.h>
+ #include <linux/slab.h>
++#include <linux/soc/qcom/fajita-smmu-pmic-diag.h>
+ 
+ #include <dt-bindings/iio/qcom,spmi-vadc.h>
+ 
+@@ -150,6 +151,7 @@
+ 	struct adc5_channel_prop	*chan_props;
+ 	struct iio_chan_spec	*iio_chans;
+ 	bool			poll_eoc;
++	bool			pmic_diag;
+ 	struct completion	complete;
+ 	struct mutex		lock;
+ 	const struct adc5_data	*data;
+@@ -207,6 +209,9 @@
+ 		if (ret)
+ 			return ret;
+ 
++		if (adc->pmic_diag && (status1 & ADC5_USR_STATUS1_CONV_FAULT))
++			return -EIO;
++
+ 		status1 &= ADC5_USR_STATUS1_REQ_STS_EOC_MASK;
+ 		if (status1 == ADC5_USR_STATUS1_EOC)
+ 			return 0;
+@@ -320,6 +325,20 @@
+ 
+ 	mutex_lock(&adc->lock);
+ 
++	if (adc->pmic_diag) {
++		if (fajita_smmu_pmic_diag_failed()) {
++			ret = -EIO;
++			goto unlock;
++		}
++		if (!adc->poll_eoc || adc->base != 0x3100 ||
++		    prop->channel != ADC5_DIE_TEMP ||
++		    chan->channel != ADC5_DIE_TEMP) {
++			ret = -EPERM;
++			goto unlock;
++		}
++	}
++
++	/* Existing 0x3142..0x3147 conversion writes; no restore or retry. */
+ 	ret = adc5_configure(adc, prop);
+ 	if (ret) {
+ 		dev_err(adc->dev, "ADC configure failed with %d\n", ret);
+@@ -347,6 +366,8 @@
+ 
+ 	ret = adc5_read_voltage_data(adc, data_volt);
+ unlock:
++	if (ret && adc->pmic_diag)
++		fajita_smmu_pmic_diag_fail();
+ 	mutex_unlock(&adc->lock);
+ 
+ 	return ret;
+@@ -441,6 +462,9 @@
+ 	u16 adc_code_volt, adc_code_cur;
+ 	int ret;
+ 
++	if (adc->pmic_diag && (chan->address >= adc->nchannels ||
++			       chan->channel != ADC5_DIE_TEMP))
++		return -EPERM;
+ 	prop = &adc->chan_props[chan->address];
+ 
+ 	switch (mask) {
+@@ -454,8 +478,11 @@
+ 			prop->prescale,
+ 			adc->data,
+ 			adc_code_volt, val);
+-		if (ret)
+-			return ret;
++		if (ret) {
++			if (adc->pmic_diag)
++				fajita_smmu_pmic_diag_fail();
++			return ret;
++		}
+ 
+ 		return IIO_VAL_INT;
+ 	default:
+@@ -853,6 +880,10 @@
+ 		if (ret)
+ 			return ret;
+ 
++		/* Reject every non-die channel, including direct IIO sysfs reads. */
++		if (adc->pmic_diag && prop.channel != ADC5_DIE_TEMP)
++			return -EPERM;
++
+ 		prop.scale_fn_type =
+ 			adc->data->adc_chans[prop.channel].scale_fn_type;
+ 		*chan_props = prop;
+@@ -878,8 +909,19 @@
+ 	struct iio_dev *indio_dev;
+ 	struct adc5_chip *adc;
+ 	struct regmap *regmap;
+-	int ret, irq_eoc;
++	int ret, irq_eoc, diag;
+ 	u32 reg;
++
++	diag = fajita_smmu_pmic_diag_mode();
++	if (diag < 0)
++		return diag;
++	if (diag) {
++		ret = fajita_smmu_pmic_diag_node(dev->of_node, true);
++		if (ret)
++			return ret;
++		if (fajita_smmu_pmic_diag_failed())
++			return -EIO;
++	}
+ 
+ 	regmap = dev_get_regmap(dev->parent, NULL);
+ 	if (!regmap)
+@@ -897,6 +939,7 @@
+ 	adc->regmap = regmap;
+ 	adc->dev = dev;
+ 	adc->base = reg;
++	adc->pmic_diag = diag;
+ 
+ 	init_completion(&adc->complete);
+ 	mutex_init(&adc->lock);
+@@ -904,6 +947,11 @@
+ 	ret = adc5_get_fw_data(adc);
+ 	if (ret)
+ 		return ret;
++
++	if (diag) {
++		adc->poll_eoc = true;
++		goto register_device;
++	}
+ 
+ 	irq_eoc = platform_get_irq(pdev, 0);
+ 	if (irq_eoc < 0) {
+@@ -917,6 +965,7 @@
+ 			return ret;
+ 	}
+ 
++register_device:
+ 	indio_dev->name = pdev->name;
+ 	indio_dev->modes = INDIO_DIRECT_MODE;
+ 	indio_dev->info = adc->data->info;
+--- a/drivers/thermal/qcom/qcom-spmi-temp-alarm.c
++++ b/drivers/thermal/qcom/qcom-spmi-temp-alarm.c
+@@ -13,6 +13,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ #include <linux/thermal.h>
++#include <linux/soc/qcom/fajita-smmu-pmic-diag.h>
+ 
+ #include "../thermal_hwmon.h"
+ 
+@@ -78,6 +79,7 @@
+ 	/* protects .thresh, .stage and chip registers */
+ 	struct mutex			lock;
+ 	bool				initialized;
++	bool				pmic_diag;
+ 
+ 	struct iio_channel		*adc;
+ 	const long			(*temp_map)[THRESH_COUNT][STAGE_COUNT];
+@@ -190,6 +192,17 @@
+ 
+ 	if (!temp)
+ 		return -EINVAL;
++
++	/* Registration can invoke this before init: never return a fake 37 C. */
++	if (chip->pmic_diag) {
++		if (!chip->adc)
++			return -ENODEV;
++		ret = iio_read_channel_processed(chip->adc, &mili_celsius);
++		if (ret < 0)
++			return ret;
++		*temp = mili_celsius;
++		return 0;
++	}
+ 
+ 	if (!chip->initialized) {
+ 		*temp = DEFAULT_TEMP;
+@@ -267,6 +280,9 @@
+ 	struct qpnp_tm_chip *chip = thermal_zone_device_priv(tz);
+ 	int ret;
+ 
++	if (chip->pmic_diag)
++		return -EPERM;
++
+ 	if (trip->type != THERMAL_TRIP_CRITICAL)
+ 		return 0;
+ 
+@@ -303,6 +319,9 @@
+ 	u8 reg = 0;
+ 	int crit_temp;
+ 
++	if (chip->pmic_diag)
++		return -EPERM;
++
+ 	mutex_lock(&chip->lock);
+ 
+ 	ret = qpnp_tm_read(chip, QPNP_TM_REG_SHUTDOWN_CTRL1, &reg);
+@@ -352,9 +371,21 @@
+ 	struct device_node *node;
+ 	u8 type, subtype, dig_major;
+ 	u32 res;
+-	int ret, irq;
++	int ret, irq = 0, diag;
+ 
+ 	node = pdev->dev.of_node;
++	diag = fajita_smmu_pmic_diag_mode();
++	if (diag < 0)
++		return diag;
++	if (diag) {
++		ret = fajita_smmu_pmic_diag_node(node, false);
++		if (ret)
++			return ret;
++		ret = fajita_smmu_pmic_diag_channel(node);
++		if (ret)
++			return ret;
++	}
++
+ 
+ 	chip = devm_kzalloc(&pdev->dev, sizeof(*chip), GFP_KERNEL);
+ 	if (!chip)
+@@ -362,6 +393,7 @@
+ 
+ 	dev_set_drvdata(&pdev->dev, chip);
+ 	chip->dev = &pdev->dev;
++	chip->pmic_diag = diag;
+ 
+ 	mutex_init(&chip->lock);
+ 
+@@ -373,18 +405,24 @@
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	irq = platform_get_irq(pdev, 0);
+-	if (irq < 0)
+-		return irq;
++	/* Even platform_get_irq can write PMIC IRQ type/polarity. */
++	if (!diag) {
++		irq = platform_get_irq(pdev, 0);
++		if (irq < 0)
++			return irq;
++	}
+ 
+ 	/* ADC based measurements are optional */
+ 	chip->adc = devm_iio_channel_get(&pdev->dev, "thermal");
+ 	if (IS_ERR(chip->adc)) {
+ 		ret = PTR_ERR(chip->adc);
+ 		chip->adc = NULL;
+-		if (ret == -EPROBE_DEFER)
++		if (diag || ret == -EPROBE_DEFER)
+ 			return ret;
+ 	}
++
++	if (diag && !chip->adc)
++		return -ENODEV;
+ 
+ 	chip->base = res;
+ 
+@@ -427,6 +465,12 @@
+ 		return dev_err_probe(&pdev->dev, PTR_ERR(chip->tz_dev),
+ 				     "failed to register sensor\n");
+ 
++	if (diag) {
++		/* Preserve firmware alarm thresholds/enables, no IRQ or init writes. */
++		devm_thermal_add_hwmon_sysfs(&pdev->dev, chip->tz_dev);
++		return 0;
++	}
++
+ 	ret = qpnp_tm_init(chip);
+ 	if (ret < 0)
+ 		return dev_err_probe(&pdev->dev, ret, "init failed\n");
+--- /dev/null
++++ b/include/linux/soc/qcom/fajita-smmu-pmic-diag.h
+@@ -0,0 +1,20 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __FAJITA_SMMU_PMIC_DIAG_H__
++#define __FAJITA_SMMU_PMIC_DIAG_H__
++#include <linux/kconfig.h>
++#include <linux/types.h>
++struct device_node;
++#if IS_ENABLED(CONFIG_FAJITA_SMMU_PMIC_DIAG)
++int fajita_smmu_pmic_diag_mode(void);
++int fajita_smmu_pmic_diag_node(struct device_node *np, bool adc);
++int fajita_smmu_pmic_diag_channel(struct device_node *np);
++bool fajita_smmu_pmic_diag_failed(void);
++void fajita_smmu_pmic_diag_fail(void);
++#else
++static inline int fajita_smmu_pmic_diag_mode(void) { return 0; }
++static inline int fajita_smmu_pmic_diag_node(struct device_node *np, bool adc) { return 0; }
++static inline int fajita_smmu_pmic_diag_channel(struct device_node *np) { return 0; }
++static inline bool fajita_smmu_pmic_diag_failed(void) { return false; }
++static inline void fajita_smmu_pmic_diag_fail(void) { }
++#endif
++#endif
+--- /dev/null
++++ b/drivers/soc/qcom/fajita-smmu-pmic-diag.c
+@@ -0,0 +1,76 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <linux/init.h>
++#include <linux/of.h>
++#include <linux/string.h>
++#include <linux/soc/qcom/fajita-smmu-pmic-diag.h>
++#include <dt-bindings/iio/qcom,spmi-vadc.h>
++
++static int pmic_diag_request __ro_after_init;
++/* Session-wide: device unbind/reprobe must not clear a conversion failure. */
++static bool pmic_diag_fault;
++
++static int __init pmic_diag_setup(char *value)
++{
++	if (pmic_diag_request || !value || strcmp(value, "1")) {
++		pmic_diag_request = -EINVAL;
++		return -EINVAL;
++	}
++	pmic_diag_request = 1;
++	return 0;
++}
++early_param("smmu_ram_diag", pmic_diag_setup);
++
++int fajita_smmu_pmic_diag_mode(void)
++{
++	if (pmic_diag_request <= 0)
++		return pmic_diag_request;
++	return of_machine_is_compatible("oneplus,fajita") ? 1 : -ENODEV;
++}
++
++int fajita_smmu_pmic_diag_node(struct device_node *np, bool adc)
++{
++	struct device_node *parent;
++	u32 base, sid;
++	int ret = -ENODEV;
++
++	if (!of_device_is_compatible(np, adc ? "qcom,spmi-adc-rev2" :
++					     "qcom,spmi-temp-alarm") ||
++	    of_property_read_u32(np, "reg", &base) ||
++	    base != (adc ? 0x3100 : 0x2400))
++		return -ENODEV;
++	parent = of_get_parent(np);
++	if (of_device_is_compatible(parent, "qcom,pm8998") &&
++	    !of_property_read_u32(parent, "reg", &sid) && !sid)
++		ret = 0;
++	of_node_put(parent);
++	return ret;
++}
++
++int fajita_smmu_pmic_diag_channel(struct device_node *np)
++{
++	struct of_phandle_args args;
++	int index, ret;
++
++	index = of_property_match_string(np, "io-channel-names", "thermal");
++	if (index < 0)
++		return index;
++	ret = of_parse_phandle_with_args(np, "io-channels", "#io-channel-cells",
++					 index, &args);
++	if (ret)
++		return ret;
++	ret = fajita_smmu_pmic_diag_node(args.np, true);
++	if (!ret && (args.args_count != 1 || args.args[0] != ADC5_DIE_TEMP))
++		ret = -EINVAL;
++	of_node_put(args.np);
++	return ret;
++}
++
++bool fajita_smmu_pmic_diag_failed(void)
++{
++	return READ_ONCE(pmic_diag_fault);
++}
++
++void fajita_smmu_pmic_diag_fail(void)
++{
++	WRITE_ONCE(pmic_diag_fault, true);
++}

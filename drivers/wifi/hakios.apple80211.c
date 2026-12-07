@@ -34,6 +34,7 @@
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <libkern/libkern.h>
+#include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/kern_event.h>
 #include <sys/kernel.h>
@@ -244,10 +245,14 @@ give(const struct apple80211req *request, const void *data, size_t length)
 static int
 give_network(const struct apple80211req *request, const struct hakios_sta_bss *bss)
 {
-	struct apple80211_scan_result *result = kalloc_data(sizeof(*result), Z_WAITOK | Z_ZERO);
+	struct apple80211_scan_result *result;
 	unsigned room = sizeof(result->elements);
 	int error;
 
+	if (bss->ssid_length > sizeof(bss->ssid) || bss->elements_length > sizeof(bss->elements)) {
+		return EINVAL;
+	}
+	result = kalloc_data(sizeof(*result), Z_WAITOK | Z_ZERO);
 	if (result == NULL) {
 		return ENOMEM;
 	}
@@ -294,7 +299,7 @@ get(struct apple80211req *request)
 	switch (request->req_type) {
 	case 43:
 	case 44: {                              /* the driver's and the hardware's name: the text alone, in 256 bytes */
-		static const char name[256] = "hakios: ath11k for the WCN6750";
+		static const char name[256] = "hakios: mac80211 station";
 
 		return give(request, name, sizeof(name));
 	}
@@ -302,23 +307,48 @@ get(struct apple80211req *request)
 		/*
 		 * What the card can do, a bit each (apple80211_var.h: APPLE80211_CAP_*): the 13 bytes are the
 		 * bits alone, from the first (the framework hands in a buffer that begins after the old
-		 * header's version word). AES, AES-CCM, power management, short slot and preamble, WPA2, WME,
-		 * short guard interval at 20 MHz. Read wrong, the framework sees no WPA2 and builds no join
-		 * for a WPA2 network ("Unable to join").
+		 * header's version word). TKIP, AES, AES-CCM, short slot and preamble, WPA/WPA1, TKIP MIC,
+		 * WPA2, WME, short guard interval at 20 MHz. Including WPA (11/13), TKIP (1) and MIC (12)
+		 * lets wifid pass WPA1-only and mixed RSN/TKIP APs down to lx_80211.
 		 */
 		uint8_t bits[13] = { 0 };
-		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
+		static const uint8_t has[] = { 1, 2, 3, 9, 10, 11, 12, 13, 14, 17, 19 };
 
 		for (unsigned i = 0; i < sizeof(has); i++) {
 			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
 		}
 		return give(request, bits, sizeof(bits));
 	}
-	case 19: {                              /* the radio's power: one radio. Until the driver is up it counts as on: it */
-		struct {                        /* is being brought up, and Darwin asks this once, early */
-			uint32_t version, radios, state[4];
-		} answer = { .version = 1, .radios = 1, .state = { !hakios_sta_present() || hakios_sta_powered() } };
+	case 106: {                             /* RSSI_BOUNDS: weakest, strongest, and auto-join floor */
+		struct {
+			uint32_t version;
+			int32_t minimum, maximum, threshold;
+		} answer = { .version = 1, .minimum = -90, .maximum = -20, .threshold = -80 };
 
+		return give(request, &answer, sizeof(answer));
+	}
+	case 5: {
+		/* lx_80211 does not enable station power saving on either backend. */
+		struct { uint32_t version, level; } answer = { 1, 0 };
+
+		if (request->req_len < sizeof(answer) || request->req_data == USER_ADDR_NULL) {
+			return EINVAL;
+		}
+		return give(request, &answer, sizeof(answer));
+	}
+	case 19: {                              /* the radio's power: one radio */
+		/*
+		 * Off until the driver is up (wifi_power_early=1 restores old early-on behavior).
+		 * Reporting off until hakios_sta_present() lets wifid see the power-up transition and
+		 * trigger auto-join for known networks once channels are ready.
+		 */
+		struct {
+			uint32_t version, radios, state[4];
+		} answer = { .version = 1, .radios = 1 };
+		uint32_t early = 0;
+
+		(void)PE_parse_boot_argn("wifi_power_early", &early, sizeof(early));
+		answer.state[0] = hakios_sta_present() ? hakios_sta_powered() : early != 0;
 		return give(request, &answer, sizeof(answer));
 	}
 	case 15:                                /* the mode: a station (APPLE80211_M_STA) */
@@ -474,10 +504,12 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 		error = asked == NULL || what == NULL ? ENOMEM : error;
 		goto out;
 	}
-	if (asked->ssid_length <= sizeof(what->ssid)) {
-		what->ssid_length = (uint8_t)asked->ssid_length;
-		memcpy(what->ssid, asked->ssid, asked->ssid_length);
+	if (asked->ssid_length > sizeof(what->ssid) || asked->channel_count > 400 || asked->name_count > 10) {
+		error = EINVAL;
+		goto out;
 	}
+	what->ssid_length = (uint8_t)asked->ssid_length;
+	memcpy(what->ssid, asked->ssid, asked->ssid_length);
 	what->passive = asked->scan_type == 2;
 	what->dwell_ms = asked->dwell_ms;
 	/* (more channels than there is room to name: every channel) */
@@ -492,7 +524,7 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 	}
 	snprintf(said, said_size, " (a scan: type %u, %u channels of which %u are not the radio's, %u ms on each, a name of %u bytes, "
 	    "%u more names, flags %#llx)", asked->scan_type, asked->channel_count, unknown, asked->dwell_ms, asked->ssid_length,
-	    asked->name_count, asked->flags);
+	    asked->name_count, (unsigned long long)asked->flags);
 	if (asked->channel_count != 0 && asked->channel_count <= 64 && what->frequency_count == 0) {
 		error = EINVAL;                 /* (nothing of what is asked for is a channel of this radio's) */
 	} else {

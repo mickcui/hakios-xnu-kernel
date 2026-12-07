@@ -27,11 +27,13 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
+#include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -259,15 +261,317 @@ load_the_tweaks(void)
 	}
 }
 
+/*
+ * Settings -> Privacy & Security hides the "Location Services" row when CommCenter is absent:
+ * -[PUIPrivacyController refreshLocationServicesAvailable] queries CoreTelephonyClient
+ * getSubscriptionInfoWithError: for the carrier LocationServicesAvailable override, and returns
+ * early on error without setting _cachedLocationServicesAvailableValue to @YES. When Preferences
+ * loads PrivacySettingsUI, preserve the stock call and fall back to @YES only if it left the
+ * cached value nil.
+ */
+static void (*orig_refresh_location_services)(id, SEL);
+static bool privacy_loc_hooked;
+
+static void
+hakios_refresh_location_services_available(id self, SEL _cmd)
+{
+	SEL get_sel = sel_getUid("_cachedLocationServicesAvailableValue");
+	SEL set_sel = sel_getUid("set_cachedLocationServicesAvailableValue:");
+
+	if (orig_refresh_location_services != NULL) {
+		orig_refresh_location_services(self, _cmd);
+	}
+	if (((id (*)(id, SEL))objc_msgSend)(self, get_sel) == nil) {
+		((void (*)(id, SEL, id))objc_msgSend)(self, set_sel, (id)kCFBooleanTrue);
+		say("hakios: privacy: PUIPrivacyController fallback -> LocationServicesAvailable=YES\n");
+	}
+}
+
+static void
+privacy_loc_try_hook(const struct mach_header *mh, intptr_t slide)
+{
+	Class cls;
+	Method m;
+
+	(void)mh;
+	(void)slide;
+	if (privacy_loc_hooked) {
+		return;
+	}
+	cls = objc_getClass("PUIPrivacyController");
+	if (cls == Nil) {
+		return;
+	}
+	m = class_getInstanceMethod(cls, sel_getUid("refreshLocationServicesAvailable"));
+	if (m == NULL) {
+		return;
+	}
+	privacy_loc_hooked = true;
+	orig_refresh_location_services =
+	    (void (*)(id, SEL))method_setImplementation(m, (IMP)hakios_refresh_location_services_available);
+	say("hakios: privacy: hooked -[PUIPrivacyController refreshLocationServicesAvailable]\n");
+}
+
+/*
+ * Settings -> General -> iPhone Storage / About reads the root volume ("/", md0 = ~2.55 GB)
+ * or IOMedia whole-disk capacity instead of our separate HFSX /private/var data volume.
+ * When Preferences is running and /private/var is a real persistent volume (> 4 GiB),
+ * report live statfs("/private/var") + statfs("/") capacity in STStorageDiskMonitor /
+ * STStorageSpace and MGCopyAnswer("DiskUsage").
+ */
+struct hakios_disk_stats {
+	uint64_t root_total;
+	uint64_t root_used;
+	uint64_t root_avail;
+	uint64_t var_total;
+	uint64_t var_free;
+	uint64_t var_avail;
+	uint64_t combined_total;
+	uint64_t combined_used;
+};
+
+static bool
+hakios_read_disk_stats(struct hakios_disk_stats *out)
+{
+	struct statfs root_sf, var_sf;
+
+	if (statfs("/private/var", &var_sf) != 0) {
+		return false;
+	}
+	out->var_total = (uint64_t)var_sf.f_blocks * (uint64_t)var_sf.f_bsize;
+	out->var_free = (uint64_t)var_sf.f_bfree * (uint64_t)var_sf.f_bsize;
+	out->var_avail = (uint64_t)var_sf.f_bavail * (uint64_t)var_sf.f_bsize;
+	if (out->var_total <= (4ULL << 30)) {
+		return false;
+	}
+	if (statfs("/", &root_sf) == 0) {
+		out->root_total = (uint64_t)root_sf.f_blocks * (uint64_t)root_sf.f_bsize;
+		out->root_avail = (uint64_t)root_sf.f_bavail * (uint64_t)root_sf.f_bsize;
+		out->root_used = out->root_total >= out->root_avail ? out->root_total - out->root_avail : 0;
+	} else {
+		out->root_total = 0;
+		out->root_avail = 0;
+		out->root_used = 0;
+	}
+	out->combined_total = out->var_total + out->root_total;
+	out->combined_used = (out->var_total >= out->var_free ? out->var_total - out->var_free : 0) + out->root_used;
+	if (out->combined_used > out->combined_total) {
+		out->combined_used = out->combined_total;
+	}
+	return true;
+}
+
+static bool is_preferences_proc;
+static bool storage_hooked;
+static long long (*orig_disk_device_size)(id, SEL);
+static long long (*orig_space_total_bytes)(id, SEL);
+static long long (*orig_space_free_bytes)(id, SEL);
+static long long (*orig_space_avail_bytes)(id, SEL);
+static long long (*orig_space_used_bytes)(id, SEL);
+static bool (*orig_space_low)(id, SEL);
+static bool (*orig_space_very_low)(id, SEL);
+
+static long long
+hakios_disk_device_size(id self, SEL _cmd)
+{
+	struct hakios_disk_stats ds;
+	long long orig = orig_disk_device_size != NULL ? orig_disk_device_size(self, _cmd) : 0;
+
+	if (hakios_read_disk_stats(&ds) && (orig <= 0 || (uint64_t)orig < ds.var_total)) {
+		return (long long)ds.combined_total;
+	}
+	return orig;
+}
+
+static long long
+hakios_space_total_bytes(id self, SEL _cmd)
+{
+	struct hakios_disk_stats ds;
+	long long orig = orig_space_total_bytes != NULL ? orig_space_total_bytes(self, _cmd) : 0;
+
+	if (hakios_read_disk_stats(&ds) && (orig <= 0 || (uint64_t)orig < ds.var_total)) {
+		return (long long)ds.combined_total;
+	}
+	return orig;
+}
+
+static long long
+hakios_space_free_bytes(id self, SEL _cmd)
+{
+	struct hakios_disk_stats ds;
+	long long orig = orig_space_free_bytes != NULL ? orig_space_free_bytes(self, _cmd) : 0;
+
+	if (hakios_read_disk_stats(&ds)) {
+		return (long long)ds.var_free;
+	}
+	return orig;
+}
+
+static long long
+hakios_space_avail_bytes(id self, SEL _cmd)
+{
+	struct hakios_disk_stats ds;
+	long long orig = orig_space_avail_bytes != NULL ? orig_space_avail_bytes(self, _cmd) : 0;
+
+	if (hakios_read_disk_stats(&ds)) {
+		return (long long)ds.var_avail;
+	}
+	return orig;
+}
+
+static long long
+hakios_space_used_bytes(id self, SEL _cmd)
+{
+	struct hakios_disk_stats ds;
+	long long orig = orig_space_used_bytes != NULL ? orig_space_used_bytes(self, _cmd) : 0;
+
+	if (hakios_read_disk_stats(&ds)) {
+		return (long long)ds.combined_used;
+	}
+	return orig;
+}
+
+static bool
+hakios_space_is_low(id self, SEL _cmd)
+{
+	struct hakios_disk_stats ds;
+
+	if (hakios_read_disk_stats(&ds) && ds.var_avail > (2ULL << 30)) {
+		return false;
+	}
+	return orig_space_low != NULL ? orig_space_low(self, _cmd) : false;
+}
+
+static bool
+hakios_space_is_very_low(id self, SEL _cmd)
+{
+	struct hakios_disk_stats ds;
+
+	if (hakios_read_disk_stats(&ds) && ds.var_avail > (1ULL << 30)) {
+		return false;
+	}
+	return orig_space_very_low != NULL ? orig_space_very_low(self, _cmd) : false;
+}
+
+static void
+storage_try_hook(const struct mach_header *mh, intptr_t slide)
+{
+	Class mon, spc;
+	Method m;
+
+	(void)mh;
+	(void)slide;
+	if (storage_hooked) {
+		return;
+	}
+	mon = objc_getClass("STStorageDiskMonitor");
+	spc = objc_getClass("STStorageSpace");
+	if (mon == Nil || spc == Nil) {
+		return;
+	}
+	storage_hooked = true;
+	if ((m = class_getInstanceMethod(mon, sel_getUid("deviceSize"))) != NULL) {
+		orig_disk_device_size = (long long (*)(id, SEL))method_setImplementation(m, (IMP)hakios_disk_device_size);
+	}
+	if ((m = class_getInstanceMethod(spc, sel_getUid("totalBytes"))) != NULL) {
+		orig_space_total_bytes = (long long (*)(id, SEL))method_setImplementation(m, (IMP)hakios_space_total_bytes);
+	}
+	if ((m = class_getInstanceMethod(spc, sel_getUid("freeBytes"))) != NULL) {
+		orig_space_free_bytes = (long long (*)(id, SEL))method_setImplementation(m, (IMP)hakios_space_free_bytes);
+	}
+	if ((m = class_getInstanceMethod(spc, sel_getUid("availableBytes"))) != NULL) {
+		orig_space_avail_bytes = (long long (*)(id, SEL))method_setImplementation(m, (IMP)hakios_space_avail_bytes);
+	}
+	if ((m = class_getInstanceMethod(spc, sel_getUid("usedBytes"))) != NULL) {
+		orig_space_used_bytes = (long long (*)(id, SEL))method_setImplementation(m, (IMP)hakios_space_used_bytes);
+	}
+	if ((m = class_getInstanceMethod(spc, sel_getUid("isLowSpace"))) != NULL) {
+		orig_space_low = (bool (*)(id, SEL))method_setImplementation(m, (IMP)hakios_space_is_low);
+	}
+	if ((m = class_getInstanceMethod(spc, sel_getUid("isVeryLowSpace"))) != NULL) {
+		orig_space_very_low = (bool (*)(id, SEL))method_setImplementation(m, (IMP)hakios_space_is_very_low);
+	}
+	say("hakios: storage: hooked STStorageDiskMonitor + STStorageSpace -> live /private/var statfs\n");
+}
+
+extern CFTypeRef MGCopyAnswer(CFStringRef key);
+
+static void
+dict_set_u64(CFMutableDictionaryRef dict, CFStringRef key, uint64_t val)
+{
+	int64_t s = (int64_t)val;
+	CFNumberRef num = CFNumberCreate(NULL, kCFNumberSInt64Type, &s);
+	if (num != NULL) {
+		CFDictionarySetValue(dict, key, num);
+		CFRelease(num);
+	}
+}
+
+static CFTypeRef
+hakios_MGCopyAnswer(CFStringRef key)
+{
+	CFTypeRef orig = MGCopyAnswer(key);
+	struct hakios_disk_stats ds;
+
+	if (!is_preferences_proc || key == NULL || CFGetTypeID(key) != CFStringGetTypeID() ||
+	    CFStringCompare(key, CFSTR("DiskUsage"), 0) != kCFCompareEqualTo) {
+		return orig;
+	}
+	if (!hakios_read_disk_stats(&ds)) {
+		return orig;
+	}
+	CFMutableDictionaryRef mut = (orig != NULL && CFGetTypeID(orig) == CFDictionaryGetTypeID())
+	    ? CFDictionaryCreateMutableCopy(NULL, 0, (CFDictionaryRef)orig)
+	    : CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	if (mut == NULL) {
+		return orig;
+	}
+	dict_set_u64(mut, CFSTR("TotalDiskCapacity"), ds.combined_total);
+	dict_set_u64(mut, CFSTR("TotalSystemCapacity"), ds.root_total);
+	dict_set_u64(mut, CFSTR("TotalSystemAvailable"), ds.root_avail);
+	dict_set_u64(mut, CFSTR("TotalDataCapacity"), ds.var_total);
+	dict_set_u64(mut, CFSTR("TotalDataAvailable"), ds.var_avail);
+	dict_set_u64(mut, CFSTR("AmountDataReserved"), 0);
+	dict_set_u64(mut, CFSTR("AmountDataAvailable"), ds.var_avail);
+	if (orig != NULL) {
+		CFRelease(orig);
+	}
+	return mut;
+}
+
+static const struct {
+	const void *replacement;
+	const void *replacee;
+} mg_interpose __attribute__((used, section("__DATA,__interpose"))) = {
+	(const void *)hakios_MGCopyAnswer,
+	(const void *)MGCopyAnswer,
+};
+
+static void
+preferences_dyld_hook(const struct mach_header *mh, intptr_t slide)
+{
+	privacy_loc_try_hook(mh, slide);
+	storage_try_hook(mh, slide);
+}
+
 __attribute__((constructor))
 static void
 hakios_tweaks_init(void)
 {
 	static bool done;
+	const char *name;
 
 	if (done) {
 		return;
 	}
 	done = true;
 	load_the_tweaks();
+	name = executable_name();
+	if (name != NULL && strcmp(name, "Preferences") == 0) {
+		is_preferences_proc = true;
+		preferences_dyld_hook(NULL, 0);
+		if (!privacy_loc_hooked || !storage_hooked) {
+			_dyld_register_func_for_add_image(preferences_dyld_hook);
+		}
+	}
 }

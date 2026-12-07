@@ -16,6 +16,8 @@
  *                         title if there is one, and the answer's own "x-" headers -- where Apple's
  *                         services say what they decided (X-Set-Apple-Store-Front; rc.jobs.store)
  *   reach NAME            what SCNetworkReachability says: the question applications ask first
+ *   probe IF NAME         inspect native NWI/DNS snapshots, then query the published DNS server
+ *                         over UDP and test HTTP by its answer; diagnostic only, not system DNS/TLS
  *   wait SECONDS
  *   wifi                  what the job com.hakios.wifi runs in every image: if the kernel was
  *                         started with wifi=1, wait for the radio's interface (en0) to appear,
@@ -47,7 +49,13 @@
 #import <Foundation/Foundation.h>
 #include <SystemConfiguration/SCNetworkReachability.h>
 #include <arpa/inet.h>
+#include <arpa/nameser.h>
 #include <errno.h>
+#include <dlfcn.h>
+#include <dns_sd.h>
+#include <stddef.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <ifaddrs.h>
 #include <mach/mach.h>
 #include <sys/sysctl.h>
@@ -61,7 +69,9 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
+#include <resolv.h>
 
 /* not in the Darwin SDK's headers, in the libraries all the same */
 extern mach_port_t bootstrap_port;
@@ -70,6 +80,7 @@ typedef const struct __SCDynamicStore *SCDynamicStoreRef;
 extern SCDynamicStoreRef SCDynamicStoreCreate(CFAllocatorRef allocator, CFStringRef name, void *callout, void *context);
 extern CFArrayRef SCDynamicStoreCopyKeyList(SCDynamicStoreRef store, CFStringRef pattern);
 extern CFPropertyListRef SCDynamicStoreCopyValue(SCDynamicStoreRef store, CFStringRef key);
+extern Boolean SCDynamicStoreSetValue(SCDynamicStoreRef store, CFStringRef key, CFPropertyListRef value);
 extern Boolean SCDynamicStoreSetNotificationKeys(SCDynamicStoreRef store, CFArrayRef keys, CFArrayRef patterns);
 extern CFRunLoopSourceRef SCDynamicStoreCreateRunLoopSource(CFAllocatorRef allocator, SCDynamicStoreRef store, CFIndex order);
 
@@ -237,6 +248,232 @@ dhcp(const char *interface)
 	}
 }
 
+/* ---- promote --------------------------------------------------------------------------------------- */
+
+struct rt_metrics {
+	uint32_t rmx_locks, rmx_mtu, rmx_hopcount;
+	int32_t  rmx_expire;
+	uint32_t rmx_recvpipe, rmx_sendpipe, rmx_ssthresh, rmx_rtt, rmx_rttvar, rmx_pksent, rmx_state;
+	uint32_t rmx_filler[3];
+};
+
+struct rt_msghdr {
+	u_short rtm_msglen;
+	u_char  rtm_version;
+	u_char  rtm_type;
+	u_short rtm_index;
+	int     rtm_flags;
+	int     rtm_addrs;
+	pid_t   rtm_pid;
+	int     rtm_seq;
+	int     rtm_errno;
+	int     rtm_use;
+	uint32_t rtm_inits;
+	struct rt_metrics rtm_rmx;
+};
+
+#define RTM_VERSION     5
+#define RTM_ADD         0x1
+#define RTF_UP          0x1
+#define RTF_GATEWAY     0x2
+#define RTF_STATIC      0x800
+#define RTA_DST         0x1
+#define RTA_GATEWAY     0x2
+#define RTA_NETMASK     0x4
+
+static void
+add_default_route(const char *gateway_ip)
+{
+	int s = socket(PF_ROUTE, SOCK_RAW, AF_INET);
+	if (s < 0) {
+		printf("net_test: route: cannot open PF_ROUTE: %s\n", strerror(errno));
+		return;
+	}
+	struct {
+		struct rt_msghdr hdr;
+		struct sockaddr_in dst;
+		struct sockaddr_in gw;
+		struct sockaddr_in mask;
+	} msg;
+	memset(&msg, 0, sizeof(msg));
+	msg.hdr.rtm_msglen = sizeof(msg);
+	msg.hdr.rtm_version = RTM_VERSION;
+	msg.hdr.rtm_type = RTM_ADD;
+	msg.hdr.rtm_flags = RTF_UP | RTF_GATEWAY | RTF_STATIC;
+	msg.hdr.rtm_addrs = RTA_DST | RTA_GATEWAY | RTA_NETMASK;
+	msg.hdr.rtm_pid = getpid();
+	msg.hdr.rtm_seq = 1;
+
+	msg.dst.sin_len = sizeof(struct sockaddr_in);
+	msg.dst.sin_family = AF_INET;
+
+	msg.gw.sin_len = sizeof(struct sockaddr_in);
+	msg.gw.sin_family = AF_INET;
+	inet_pton(AF_INET, gateway_ip, &msg.gw.sin_addr);
+
+	msg.mask.sin_len = sizeof(struct sockaddr_in);
+	msg.mask.sin_family = AF_INET;
+
+	if (write(s, &msg, sizeof(msg)) < 0) {
+		if (errno == EEXIST) {
+			printf("net_test: route: default route to %s already exists\n", gateway_ip);
+		} else {
+			printf("net_test: route: add default route to %s: %s\n", gateway_ip, strerror(errno));
+		}
+	} else {
+		printf("net_test: route: default route to %s added\n", gateway_ip);
+	}
+	close(s);
+}
+
+static NSString *
+ip_string_from_data(NSData *data)
+{
+	if (![data isKindOfClass:NSData.class] || data.length < 4) {
+		return nil;
+	}
+	const uint8_t *b = (const uint8_t *)data.bytes;
+	return [NSString stringWithFormat:@"%u.%u.%u.%u", b[0], b[1], b[2], b[3]];
+}
+
+static NSArray *
+dns_strings_from_data(NSData *data)
+{
+	if (![data isKindOfClass:NSData.class] || data.length < 4) {
+		return @[];
+	}
+	NSMutableArray *arr = [NSMutableArray array];
+	const uint8_t *b = (const uint8_t *)data.bytes;
+	for (NSUInteger i = 0; i + 4 <= data.length; i += 4) {
+		[arr addObject:[NSString stringWithFormat:@"%u.%u.%u.%u", b[i], b[i+1], b[i+2], b[i+3]]];
+	}
+	return arr;
+}
+
+static void
+publish(SCDynamicStoreRef session, CFStringRef key, CFPropertyListRef value)
+{
+	if (!SCDynamicStoreSetValue(session, key, value)) {
+		printf("net_test: promote: DynamicStore rejected %s\n", [(__bridge NSString *)key UTF8String]);
+	}
+}
+
+static void
+promote(const char *interface)
+{
+	SCDynamicStoreRef session = SCDynamicStoreCreate(NULL, CFSTR("net_test promote"), NULL, NULL);
+	if (session == NULL) {
+		printf("net_test: promote: cannot open DynamicStore\n");
+		return;
+	}
+	CFArrayRef keys = SCDynamicStoreCopyKeyList(session, CFSTR("State:/Network/Service/[^/]+/IPv4"));
+	NSString *targetService = nil;
+	NSString *router = nil;
+	NSArray *dnsServers = nil;
+	NSString *ifname = [NSString stringWithUTF8String:interface];
+
+	if (keys != NULL) {
+		for (CFIndex i = 0; i < CFArrayGetCount(keys); i++) {
+			NSString *key = (__bridge NSString *)CFArrayGetValueAtIndex(keys, i);
+			NSDictionary *val = CFBridgingRelease(SCDynamicStoreCopyValue(session, (__bridge CFStringRef)key));
+			if (![val isKindOfClass:NSDictionary.class]) {
+				continue;
+			}
+			if ([val[@"InterfaceName"] isEqual:ifname] || [val[@"ConfirmedInterfaceName"] isEqual:ifname]) {
+				NSArray *parts = [key componentsSeparatedByString:@"/"];
+				if (parts.count >= 4) {
+					targetService = parts[3];
+				}
+				if (val[@"Router"]) {
+					router = [val[@"Router"] description];
+				} else if (val[@"ARPResolvedIPAddress"]) {
+					router = [val[@"ARPResolvedIPAddress"] description];
+				}
+				break;
+			}
+		}
+		CFRelease(keys);
+	}
+	if (targetService != nil) {
+		NSString *dnsKey = [NSString stringWithFormat:@"State:/Network/Service/%@/DNS", targetService];
+		NSDictionary *dnsVal = CFBridgingRelease(SCDynamicStoreCopyValue(session, (__bridge CFStringRef)dnsKey));
+		if ([dnsVal isKindOfClass:NSDictionary.class] && [dnsVal[@"ServerAddresses"] isKindOfClass:NSArray.class]) {
+			dnsServers = dnsVal[@"ServerAddresses"];
+		}
+		if (router == nil || dnsServers == nil || dnsServers.count == 0) {
+			NSString *dhcpKey = [NSString stringWithFormat:@"State:/Network/Service/%@/DHCP", targetService];
+			NSDictionary *dhcpVal = CFBridgingRelease(SCDynamicStoreCopyValue(session, (__bridge CFStringRef)dhcpKey));
+			if ([dhcpVal isKindOfClass:NSDictionary.class]) {
+				if (router == nil && dhcpVal[@"Option_3"]) {
+					router = ip_string_from_data(dhcpVal[@"Option_3"]);
+				}
+				if ((dnsServers == nil || dnsServers.count == 0) && dhcpVal[@"Option_6"]) {
+					dnsServers = dns_strings_from_data(dhcpVal[@"Option_6"]);
+				}
+			}
+		}
+	}
+	struct in_addr routerAddress;
+	if (targetService == nil || router == nil || inet_pton(AF_INET, router.UTF8String, &routerAddress) != 1 ||
+	    routerAddress.s_addr == INADDR_ANY || dnsServers.count == 0) {
+		printf("net_test: promote %s: DHCP service, router or DNS is not ready; leaving global configuration unchanged\n", interface);
+		CFRelease(session);
+		return;
+	}
+	for (id server in dnsServers) {
+		struct in_addr address;
+		if (![server isKindOfClass:NSString.class] || inet_pton(AF_INET, [server UTF8String], &address) != 1 ||
+		    address.s_addr == INADDR_ANY) {
+			printf("net_test: promote %s: invalid DHCP DNS address; leaving global configuration unchanged\n", interface);
+			CFRelease(session);
+			return;
+		}
+	}
+
+	NSMutableDictionary *globalIPv4 = [NSMutableDictionary dictionary];
+	globalIPv4[@"PrimaryInterface"] = ifname;
+	globalIPv4[@"PrimaryService"] = targetService;
+	globalIPv4[@"Router"] = router;
+	publish(session, CFSTR("State:/Network/Global/IPv4"), (__bridge CFPropertyListRef)globalIPv4);
+
+	NSDictionary *setupGlobal = @{ @"ServiceOrder": @[ targetService ] };
+	publish(session, CFSTR("Setup:/Network/Global/IPv4"), (__bridge CFPropertyListRef)setupGlobal);
+
+	NSMutableDictionary *globalDNS = [NSMutableDictionary dictionary];
+	globalDNS[@"ServerAddresses"] = dnsServers;
+	publish(session, CFSTR("State:/Network/Global/DNS"), (__bridge CFPropertyListRef)globalDNS);
+
+	NSString *ifaceKey = [NSString stringWithFormat:@"Setup:/Network/Service/%@/Interface", targetService];
+	NSDictionary *setupIface = @{
+		@"DeviceName": ifname,
+		@"UserDefinedName": @"Wi-Fi",
+		@"Type": @"Ethernet"
+	};
+	publish(session, (__bridge CFStringRef)ifaceKey, (__bridge CFPropertyListRef)setupIface);
+
+	add_default_route(router.UTF8String);
+
+	mkdir("/private/var/run", 0755);
+	mkdir("/var/run", 0755);
+	FILE *fp = fopen("/var/run/resolv.conf", "w");
+	if (fp) {
+		for (NSString *d in dnsServers) {
+			fprintf(fp, "nameserver %s\n", d.UTF8String);
+		}
+		if (fclose(fp) != 0) {
+			printf("net_test: promote: writing resolv.conf failed: %s\n", strerror(errno));
+		}
+	} else {
+		printf("net_test: promote: cannot open resolv.conf: %s\n", strerror(errno));
+	}
+	res_init();
+
+	printf("net_test: promote %s: service %s, router %s, dns %s\n",
+		interface, targetService.UTF8String, router.UTF8String,
+		[dnsServers componentsJoinedByString:@" "].UTF8String);
+	CFRelease(session);
+}
+
 /* ---- resolve, tcp ---------------------------------------------------------------------------------- */
 
 static bool
@@ -244,8 +481,17 @@ resolve(const char *name, char *first, size_t size)
 {
 	struct addrinfo hints = { .ai_socktype = SOCK_STREAM }, *list = NULL, *a;
 	double start = seconds();
-	int error = getaddrinfo(name, NULL, &hints, &list);
+	int error = -1;
 	char text[64];
+
+	for (int attempt = 0; attempt < 10; attempt++) {
+		res_init();
+		error = getaddrinfo(name, NULL, &hints, &list);
+		if (error == 0) {
+			break;
+		}
+		usleep(500000);
+	}
 
 	if (error != 0) {
 		printf("net_test: resolve %s: %s (after %.2f s)\n", name, gai_strerror(error), seconds() - start);
@@ -266,8 +512,40 @@ resolve(const char *name, char *first, size_t size)
 	return true;
 }
 
+static int
+connect_bounded(int s, const struct sockaddr *address, socklen_t length)
+{
+	int flags = fcntl(s, F_GETFL);
+	if (flags < 0 || fcntl(s, F_SETFL, flags | O_NONBLOCK) < 0) {
+		return -1;
+	}
+	int result = connect(s, address, length);
+	if (result < 0 && errno == EINPROGRESS) {
+		struct pollfd event = { .fd = s, .events = POLLOUT };
+		result = poll(&event, 1, 8000);
+		if (result > 0) {
+			int error = 0;
+			socklen_t size = sizeof(error);
+			result = getsockopt(s, SOL_SOCKET, SO_ERROR, &error, &size);
+			if (result == 0 && error != 0) {
+				errno = error;
+				result = -1;
+			}
+		} else {
+			if (result == 0) errno = ETIMEDOUT;
+			result = -1;
+		}
+	}
+	int error = errno;
+	if (fcntl(s, F_SETFL, flags) < 0 && result == 0) {
+		return -1;
+	}
+	errno = error;
+	return result;
+}
+
 static void
-tcp(const char *host, const char *port)
+tcp_at(const char *host, const char *port, const char *address)
 {
 	struct addrinfo hints = { .ai_family = AF_INET, .ai_socktype = SOCK_STREAM }, *list = NULL;
 	char request[256], answer[2048], *end;
@@ -275,20 +553,34 @@ tcp(const char *host, const char *port)
 	ssize_t n, total = 0;
 	int s, error;
 
-	error = getaddrinfo(host, port, &hints, &list);
+	if (address != NULL) hints.ai_flags = AI_NUMERICHOST;
+	error = getaddrinfo(address ? address : host, port, &hints, &list);
 	if (error != 0) {
 		printf("net_test: tcp %s: %s\n", host, gai_strerror(error));
 		return;
 	}
 	s = socket(AF_INET, SOCK_STREAM, 0);
-	if (s < 0 || connect(s, list->ai_addr, list->ai_addrlen) != 0) {
+	if (s < 0 || connect_bounded(s, list->ai_addr, list->ai_addrlen) != 0) {
 		printf("net_test: tcp %s port %s: %s (after %.2f s)\n", host, port, strerror(errno), seconds() - start);
+		if (s >= 0) close(s);
 		freeaddrinfo(list);
 		return;
 	}
-	printf("net_test: tcp %s port %s: connected in %.2f s\n", host, port, seconds() - start);
+	struct timeval timeout = { .tv_sec = 8 };
+	int no_sigpipe = 1;
+	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+	setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+	setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
+	printf("net_test: tcp %s port %s: connected in %.2f s%s\n", host, port, seconds() - start,
+	    address ? " (raw-DNS address; bypasses system resolver)" : "");
 	snprintf(request, sizeof(request), "GET / HTTP/1.0\r\nHost: %s\r\nUser-Agent: net_test\r\n\r\n", host);
-	write(s, request, strlen(request));
+	ssize_t sent = write(s, request, strlen(request));
+	if (sent != (ssize_t)strlen(request)) {
+		printf("net_test: tcp %s: request incomplete (%zd bytes)%s\n", host, sent, sent < 0 ? strerror(errno) : "");
+		close(s);
+		freeaddrinfo(list);
+		return;
+	}
 	answer[0] = 0;
 	while ((n = read(s, total == 0 ? answer : request, total == 0 ? sizeof(answer) - 1 : sizeof(request))) > 0) {
 		if (total == 0) {
@@ -302,6 +594,213 @@ tcp(const char *host, const char *port)
 	printf("net_test: tcp %s: %zd bytes in %.2f s, the answer begins \"%s\"\n", host, total, seconds() - start, answer);
 	close(s);
 	freeaddrinfo(list);
+}
+
+/* ---- probe ----------------------------------------------------------------------------------------- */
+
+/* dnsinfo version 20170629 uses four-byte packing, including on arm64. */
+#pragma pack(push, 4)
+struct dns_resolver_view {
+	const char *domain;
+	int32_t n_nameserver;
+	struct sockaddr **nameserver;
+	uint16_t port;
+	int32_t n_search;
+	const char **search;
+	int32_t n_sortaddr;
+	void **sortaddr;
+	const char *options;
+	uint32_t timeout, search_order, if_index, flags, reach_flags, service_identifier;
+};
+struct dns_config_view {
+	int32_t n_resolver;
+	struct dns_resolver_view **resolver;
+	int32_t n_scoped_resolver;
+	struct dns_resolver_view **scoped_resolver;
+	uint64_t generation;
+	int32_t n_service_specific_resolver;
+	struct dns_resolver_view **service_specific_resolver;
+	uint32_t version;
+};
+#pragma pack(pop)
+_Static_assert(offsetof(struct dns_config_view, version) == 44, "dnsinfo configuration ABI");
+_Static_assert(offsetof(struct dns_resolver_view, flags) == 68, "dnsinfo resolver ABI");
+
+static void
+native_dns_dump(const void *configuration)
+{
+	const struct dns_config_view *config = configuration;
+	printf("net_test: probe: native DNS version %u, default %d, scoped %d, service-specific %d\n", config->version,
+	    config->n_resolver, config->n_scoped_resolver, config->n_service_specific_resolver);
+	if (config->version != 20170629) return;
+	struct dns_resolver_view **groups[] = { config->resolver, config->scoped_resolver, config->service_specific_resolver };
+	int counts[] = { config->n_resolver, config->n_scoped_resolver, config->n_service_specific_resolver };
+	const char *labels[] = { "default", "scoped", "service" };
+	for (int group = 0; group < 3; group++) {
+		if (!groups[group] || counts[group] < 0 || counts[group] > 64) continue;
+		for (int i = 0; i < counts[group]; i++) {
+			const struct dns_resolver_view *r = groups[group][i];
+			if (!r) continue;
+			printf("net_test: probe: DNS %s[%d]: domain=%s servers=%d if_index=%u flags=%#x reach=%#x options=%s\n",
+			    labels[group], i, r->domain ? r->domain : "(default)", r->n_nameserver, r->if_index, r->flags,
+			    r->reach_flags, r->options ? r->options : "(none)");
+			if (!r->nameserver || r->n_nameserver < 0 || r->n_nameserver > 64) continue;
+			for (int j = 0; j < r->n_nameserver; j++) {
+				const struct sockaddr *server = r->nameserver[j];
+				char address[INET6_ADDRSTRLEN];
+				const void *value = NULL;
+				if (server && server->sa_family == AF_INET && server->sa_len >= sizeof(struct sockaddr_in))
+					value = &((const struct sockaddr_in *)server)->sin_addr;
+				else if (server && server->sa_family == AF_INET6 && server->sa_len >= sizeof(struct sockaddr_in6))
+					value = &((const struct sockaddr_in6 *)server)->sin6_addr;
+				if (value && inet_ntop(server->sa_family, value, address, sizeof(address)))
+					printf("net_test: probe: DNS %s[%d] server[%d]=%s\n", labels[group], i, j, address);
+			}
+		}
+	}
+}
+
+static void
+dns_service_answer(DNSServiceRef service, DNSServiceFlags flags, uint32_t index, DNSServiceErrorType error,
+    const char *name, const struct sockaddr *address, uint32_t ttl, void *context)
+{
+	(void)service;
+	(void)address;
+	(void)ttl;
+	*(bool *)context = true;
+	printf("net_test: probe: DNSServiceGetAddrInfo callback: error=%d flags=%#x interface=%u name=%s\n",
+	    error, flags, index, name ? name : "(none)");
+}
+
+static void
+dns_service_probe(const char *name)
+{
+	DNSServiceRef service = NULL;
+	bool replied = false;
+	DNSServiceErrorType error = DNSServiceGetAddrInfo(&service, 0, 0, kDNSServiceProtocol_IPv4, name,
+	    dns_service_answer, &replied);
+	printf("net_test: probe: DNSServiceGetAddrInfo start: %d\n", error);
+	if (error == kDNSServiceErr_NoError) {
+		struct pollfd event = { .fd = DNSServiceRefSockFD(service), .events = POLLIN };
+		int ready = event.fd >= 0 ? poll(&event, 1, 3000) : -1;
+		if (ready > 0 && (event.revents & POLLIN)) {
+			error = DNSServiceProcessResult(service);
+			printf("net_test: probe: DNSServiceProcessResult: %d, callback %s\n", error, replied ? "received" : "absent");
+		} else {
+			printf("net_test: probe: DNSServiceGetAddrInfo no response: poll=%d events=%#x\n", ready, event.revents);
+		}
+	}
+	if (service) DNSServiceRefDeallocate(service);
+}
+
+static void
+probe(const char *interface, const char *name)
+{
+	void *(*nwi_copy)(void) = dlsym(RTLD_DEFAULT, "nwi_state_copy");
+	void (*nwi_release)(void *) = dlsym(RTLD_DEFAULT, "nwi_state_release");
+	void *(*nwi_interface)(void *, const char *) = dlsym(RTLD_DEFAULT, "nwi_state_get_ifstate");
+	uint64_t (*nwi_flags)(void *) = dlsym(RTLD_DEFAULT, "nwi_ifstate_get_flags");
+	if (nwi_copy && nwi_release && nwi_interface && nwi_flags) {
+		void *state = nwi_copy();
+		void *iface = state ? nwi_interface(state, interface) : NULL;
+		printf("net_test: probe: NWI snapshot %s, %s %s, flags %#llx\n", state ? "present" : "absent", interface,
+		    iface ? "present" : "absent", iface ? (unsigned long long)nwi_flags(iface) : 0ull);
+		if (state) nwi_release(state);
+	} else {
+		printf("net_test: probe: NWI inspection API unavailable\n");
+	}
+	void *(*dns_copy)(void) = dlsym(RTLD_DEFAULT, "dns_configuration_copy");
+	void (*dns_free)(void *) = dlsym(RTLD_DEFAULT, "dns_configuration_free");
+	if (dns_copy && dns_free) {
+		void *configuration = dns_copy();
+		printf("net_test: probe: native DNS configuration snapshot %s\n", configuration ? "present" : "absent");
+		if (configuration) {
+			native_dns_dump(configuration);
+			dns_free(configuration);
+		}
+	} else {
+		printf("net_test: probe: native DNS inspection API unavailable\n");
+	}
+	struct stat status;
+	if (stat("/var/run/mDNSResponder", &status) == 0) {
+		printf("net_test: probe: mDNSResponder endpoint %s\n", S_ISSOCK(status.st_mode) ? "is a socket" : "is not a socket");
+	} else {
+		printf("net_test: probe: mDNSResponder endpoint: %s\n", strerror(errno));
+	}
+	FILE *file = fopen("/etc/resolv.conf", "r");
+	if (file) {
+		char line[256];
+		while (fgets(line, sizeof(line), file)) {
+			if (strncmp(line, "nameserver ", 11) == 0) printf("net_test: probe: resolv.conf: %s", line);
+		}
+		fclose(file);
+	} else {
+		printf("net_test: probe: cannot read resolv.conf: %s\n", strerror(errno));
+	}
+
+	dns_service_probe(name);
+	SCDynamicStoreRef store = SCDynamicStoreCreate(NULL, CFSTR("net_test probe"), NULL, NULL);
+	NSDictionary *dns = store ? CFBridgingRelease(SCDynamicStoreCopyValue(store, CFSTR("State:/Network/Global/DNS"))) : nil;
+	if (store) CFRelease(store);
+	NSArray *servers = [dns isKindOfClass:NSDictionary.class] ? dns[@"ServerAddresses"] : nil;
+	if (![servers isKindOfClass:NSArray.class]) {
+		printf("net_test: probe: no published DNS servers; raw transport not tested\n");
+		return;
+	}
+	unsigned char query[512], answer[4096];
+	int length = res_mkquery(ns_o_query, name, ns_c_in, ns_t_a, NULL, 0, NULL, query, sizeof(query));
+	if (length < 0) {
+		printf("net_test: probe: cannot construct DNS query\n");
+		return;
+	}
+	for (id server in servers) {
+		struct sockaddr_in peer = { .sin_len = sizeof(peer), .sin_family = AF_INET, .sin_port = htons(53) };
+		if (![server isKindOfClass:NSString.class] || inet_pton(AF_INET, [server UTF8String], &peer.sin_addr) != 1) continue;
+		int s = socket(AF_INET, SOCK_DGRAM, 0);
+		if (s < 0) {
+			printf("net_test: probe: UDP socket: %s\n", strerror(errno));
+			return;
+		}
+		struct timeval timeout = { .tv_sec = 3 };
+		if (setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
+		    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0 ||
+		    connect(s, (struct sockaddr *)&peer, sizeof(peer)) != 0 || send(s, query, length, 0) != length) {
+			printf("net_test: probe: raw DNS to %s: %s\n", [server UTF8String], strerror(errno));
+			close(s);
+			continue;
+		}
+		ssize_t received = recv(s, answer, sizeof(answer), 0);
+		int error = errno;
+		close(s);
+		if (received < 0) {
+			printf("net_test: probe: raw DNS from %s: %s\n", [server UTF8String], strerror(error));
+			continue;
+		}
+		if (received < 12 || answer[0] != query[0] || answer[1] != query[1] || (answer[2] & 0xfa) != 0x80 ||
+		    (answer[3] & 0x0f) != 0) {
+			printf("net_test: probe: raw DNS from %s: rejected or truncated reply (%zd bytes)\n", [server UTF8String], received);
+			continue;
+		}
+		ns_msg message;
+		ns_rr record;
+		if (ns_initparse(answer, (int)received, &message) < 0 || ns_msg_count(message, ns_s_qd) != 1 ||
+		    ns_parserr(&message, ns_s_qd, 0, &record) < 0 || strcasecmp(ns_rr_name(record), name) != 0 ||
+		    ns_rr_type(record) != ns_t_a || ns_rr_class(record) != ns_c_in) {
+			printf("net_test: probe: raw DNS from %s: malformed or mismatched response\n", [server UTF8String]);
+			continue;
+		}
+		for (int i = 0; i < ns_msg_count(message, ns_s_an); i++) {
+			if (ns_parserr(&message, ns_s_an, i, &record) == 0 && ns_rr_type(record) == ns_t_a &&
+			    ns_rr_class(record) == ns_c_in && ns_rr_rdlen(record) == 4) {
+				char address[INET_ADDRSTRLEN];
+				if (inet_ntop(AF_INET, ns_rr_rdata(record), address, sizeof(address)) == NULL) continue;
+				printf("net_test: probe: raw DNS %s via %s: %s (bypasses mDNSResponder)\n", name, [server UTF8String], address);
+				tcp_at(name, "80", address);
+				return;
+			}
+		}
+		printf("net_test: probe: raw DNS from %s: no IPv4 answer\n", [server UTF8String]);
+	}
 }
 
 /* ---- fetch, reach ---------------------------------------------------------------------------------- */
@@ -320,6 +819,17 @@ fetch(const char *address)
 		if (error != nil) {
 			printf("net_test: fetch %s: FAILED after %.2f s: %s (%s %ld)\n", address, seconds() - start,
 			    error.localizedDescription.UTF8String, error.domain.UTF8String, (long)error.code);
+			NSError *detail = error;
+			for (int depth = 0; detail && depth < 3; depth++) {
+				id path = detail.userInfo[@"_NSURLErrorNWPathKey"] ?: detail.userInfo[@"NSURLErrorNWPathKey"];
+				if (path) printf("net_test: fetch %s: network path: %s\n", address, [path description].UTF8String);
+				printf("net_test: fetch %s: error detail %d: %s %ld, stream domain=%s code=%s\n", address, depth,
+				    detail.domain.UTF8String, (long)detail.code,
+				    [detail.userInfo[@"_kCFStreamErrorDomainKey"] description].UTF8String ?: "(none)",
+				    [detail.userInfo[@"_kCFStreamErrorCodeKey"] description].UTF8String ?: "(none)");
+				id underlying = detail.userInfo[NSUnderlyingErrorKey];
+				detail = [underlying isKindOfClass:NSError.class] ? underlying : nil;
+			}
 		} else {
 			NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
 			NSRange title = [text rangeOfString:@"<title>"], close = [text rangeOfString:@"</title>"];
@@ -569,10 +1079,18 @@ main(int argc, char **argv)
 				printf("net_test: waitaddr %s: %s after %.1f s\n", interface, show(interface, true) ? "an address" :
 				    "NO address", seconds() - start);
 				show(interface, false);
+				if (show(interface, true)) {
+					promote(interface);
+				}
+			} else if (strcmp(step, "promote") == 0 && i + 1 < argc) {
+				promote(argv[++i]);
 			} else if (strcmp(step, "resolve") == 0 && i + 1 < argc) {
 				resolve(argv[++i], NULL, 0);
+			} else if (strcmp(step, "probe") == 0 && i + 2 < argc) {
+				probe(argv[i + 1], argv[i + 2]);
+				i += 2;
 			} else if (strcmp(step, "tcp") == 0 && i + 2 < argc) {
-				tcp(argv[i + 1], argv[i + 2]);
+				tcp_at(argv[i + 1], argv[i + 2], NULL);
 				i += 2;
 			} else if (strcmp(step, "fetch") == 0 && i + 1 < argc) {
 				fetch(argv[++i]);

@@ -4,6 +4,10 @@
 every two steps, and an honest account of how far it has got. **Nothing here has written a byte to a phone.** The first two
 stages are tools that only read; the rest is a plan for a person at the desk.
 
+## Fajita r16 and native UFS
+
+The installed fajita r16 image starts from `boot_a`. Keep the installed slot and `darwin` volumes available while qualifying the native path with the dedicated RAM-only loader. Recovery from a failed N1 handoff starts with a physical cold power cycle to stock fastboot. The later native install and lossless system update each require their own write approval, exact partition boundaries and a verified recovery plan. [Fajita storage stages and recovery](fajita-storage-native-ufs.md)
+
 ## Why this order
 
 A phone is bricked by writing the wrong thing to the chain it starts from, or by leaving it with no slot that starts. So:

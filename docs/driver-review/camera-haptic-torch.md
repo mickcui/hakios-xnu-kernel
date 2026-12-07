@@ -1,5 +1,17 @@
 # Driver review: camera, haptics, torch
 
+## 2026-11-15 Fajita r4-first-error repair addendum
+
+The device-local `hakios.camera_camss845.c` now installs and verifies the context and all TRANS targets before publishing the six exact SMRs. Cleanup still requires producer/DMA quiescence and the existing SMMU lock; it rejects EXID, withdraws every attempted SMR to its original invalid snapshot, then retains the original context disable/TLB sync/restore sequence. Unknown SMRs are not overwritten. All write-attempt journal bits precede callbacks.
+
+Only a saved S2CR exactly equal to `0x200ff`, with both the before and direct-FAULT-write readbacks exactly equal to this run's TRANS word, qualifies for the public Qualcomm `0x100ff` FAULT encoding. Non-EXID and the original invalid SMR are checked again; final readback must be exactly `0x200ff`. Callback errors, different words or real BYPASS readback quarantine the capture. No active-stream BYPASS, broad quirk flag, new CB reservation, relaxed readback mask, global reset or fault acknowledgement was added. Physical accessors retain `dsb sy` around MMIO. This changes SMMU sequencing/encoding, not PMIC vote values, storage permissions or the loader.
+
+Public reference: fixed SDM845 Linux `a4a685e21b3a97d5b2ee39ac612929c1a868fd20`, archived in `work/imx371-r4-fix-20261115/source-reference/`. Linux documents the paired ignored-FAULT/BYPASS-to-FAULT behavior; it does not attest the running firmware or supply a firmware lease. SMR-first retirement is this project's reasoning under quiet/non-EXID/ownership assumptions, not a verbatim Linux teardown claim.
+
+Evidence: natural replay of the actual pre-fix C reproduces `-5`, offset `0xc24`, expected `0x20000`, observed `0x200ff`; repaired C binds and restores the exact snapshot in the same model. Actual-C ASan/UBSan suites pass 77 recovery cases, 405 CAMSS cases and 1471 provider cases/1244 fault sites. The r4 slot9/CB7 provider model reaches RAW export after recovery; an unsupported restore model still suppresses export. These are synthetic test frames, not phone images. An independent capture-enabled XNU image links (raw make2 for existing symbol-set checks, judge0), hash `f4fc69dfd789d6a1174d525fbb8d08c0e7d41230021d6c2a85b106d05b79cd62`.
+
+No phone run occurred in this repair task. The allocator still does not prove firmware slot/CB ownership; locks and snapshots only constrain cooperating/visible writers. Hardware conversion, MMIO behavior, in-flight transactions and actual restore/first-frame acceptance remain unverified. This code change does not grant hardware authorization or remove the existing safety boundary. Earlier failed tests and the old-source negative control are retained in the work directory.
+
 ## Scope and method
 
 Read-only audit. Files read in full unless noted.

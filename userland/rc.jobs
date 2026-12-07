@@ -7,3 +7,7 @@
 # the processors: how many, and -- once the system has settled -- whether they work at the same time
 /redwood/bin/cpu_test
 /redwood/bin/cpu_test 240 &
+/redwood/bin/net_test show dhcp en0 waitaddr en0 60 store
+/redwood/bin/net_test wait 2 probe en0 example.com
+/redwood/bin/net_test resolve example.com tcp example.com 80 reach example.com
+/redwood/bin/net_test fetch https://example.com/ fetch https://www.apple.com/library/test/success.html

@@ -316,6 +316,79 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
+/*
+ * Built-in AppleMobileFileIntegrity IOService (adopted from pixel3-ios 0164):
+ * answers libmis/installd selector 6 ("is this cdhash in a trust cache?") with
+ * kIOReturnSuccess so ad-hoc / removable system apps validate without 0xe8008001.
+ */
+#define HAKIOS_AMFI_SEL_TRUSTCACHE 6
+
+class AppleMobileFileIntegrity : public IOService
+{
+	OSDeclareDefaultStructors(AppleMobileFileIntegrity);
+public:
+	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(AppleMobileFileIntegrity, IOService);
+
+bool
+AppleMobileFileIntegrity::start(IOService * provider)
+{
+	if (!IOService::start(provider)) {
+		return false;
+	}
+	setProperty(kIOUserClientClassKey, "AppleMobileFileIntegrityUserClient");
+	setName("AppleMobileFileIntegrity");
+	registerService();
+	IOLog("MiniAMFI: AppleMobileFileIntegrity registered (every cdhash trusted)\n");
+	return true;
+}
+
+class AppleMobileFileIntegrityUserClient : public IOUserClient
+{
+	OSDeclareDefaultStructors(AppleMobileFileIntegrityUserClient);
+public:
+	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
+	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments * args,
+	    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(AppleMobileFileIntegrityUserClient, IOUserClient);
+
+IOReturn
+AppleMobileFileIntegrityUserClient::clientClose(void)
+{
+	terminate();
+	return kIOReturnSuccess;
+}
+
+IOReturn
+AppleMobileFileIntegrityUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments * args,
+    IOExternalMethodDispatch * dispatch __unused, OSObject * target __unused, void * reference __unused)
+{
+	static uint32_t logged;
+	char procname[32] = "?";
+
+	if (selector == HAKIOS_AMFI_SEL_TRUSTCACHE) {
+		uint32_t len = args->structureInputDescriptor != NULL ?
+		    (uint32_t)args->structureInputDescriptor->getLength() : args->structureInputSize;
+		if (len < 20) {
+			return kIOReturnBadArgument;
+		}
+		if (logged < 8) {
+			logged++;
+			proc_selfname(procname, sizeof(procname));
+			IOLog("MiniAMFI: %s asks whether %u-byte cdhash is in trust cache: yes\n", procname, len);
+		}
+		return kIOReturnSuccess;
+	}
+	proc_selfname(procname, sizeof(procname));
+	IOLog("MiniAMFI: %s selector %u (%u scalars in, %u bytes in) unsupported\n",
+	    procname, selector, args->scalarInputCount, args->structureInputSize);
+	return kIOReturnUnsupported;
+}
+
 void
 MiniAppleKeyStoreStart(void)
 {
@@ -326,10 +399,21 @@ MiniAppleKeyStoreStart(void)
 	if (resources == NULL || store == NULL || !store->init() || !store->attach(resources)) {
 		OSSafeReleaseNULL(store);
 		IOLog("MiniAppleKeyStore: cannot create the service\n");
-		return;
+	} else {
+		if (!store->start(resources)) {
+			store->detach(resources);
+		}
+		store->release();
 	}
-	if (!store->start(resources)) {
-		store->detach(resources);
+
+	AppleMobileFileIntegrity * amfi = OSTypeAlloc(AppleMobileFileIntegrity);
+	if (resources == NULL || amfi == NULL || !amfi->init() || !amfi->attach(resources)) {
+		OSSafeReleaseNULL(amfi);
+		IOLog("MiniAMFI: cannot create AppleMobileFileIntegrity service\n");
+	} else {
+		if (!amfi->start(resources)) {
+			amfi->detach(resources);
+		}
+		amfi->release();
 	}
-	store->release();
 }

@@ -18,7 +18,10 @@
 #include <mach/mach_types.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
+#include <sys/hakios.cpufreq_gov.h>
+#include <sys/hakios.health.h>
 #include <sys/hakios.input.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
 
@@ -105,6 +108,10 @@ domain_of(uint32_t phys_id)
 	return core < 4 ? 0 : core < 7 ? 1 : 2;
 }
 
+static vm_offset_t cpufreq_base[EPSS_DOMAINS];
+static uint32_t cpufreq_mhz_table[EPSS_DOMAINS][EPSS_TABLE_ROWS];
+static uint32_t cpufreq_rows[EPSS_DOMAINS];
+
 static void
 raise_domain(uint32_t domain, uint32_t cores)
 {
@@ -127,9 +134,16 @@ raise_domain(uint32_t domain, uint32_t cores)
 		if (row > 0 && (entry == prev_entry || khz < top_khz || (!sdm845 && khz <= top_khz))) {
 			break;                  /* the table ends by repeating its last row */
 		}
+		if (domain < EPSS_DOMAINS) {
+			cpufreq_mhz_table[domain][row] = khz / 1000;
+			cpufreq_rows[domain] = row + 1;
+		}
 		prev_entry = entry;
 		top = row;
 		top_khz = khz;
+	}
+	if (domain < EPSS_DOMAINS) {
+		cpufreq_base[domain] = base;
 	}
 	was = *(volatile uint32_t *)(base + perf_state);
 	*(volatile uint32_t *)(base + perf_state) = top;
@@ -598,6 +612,92 @@ hakios_ddr_quiesce(void)
 	tell("ddr: memory bandwidth vote %u for the loader: %s\n", rest, done ? "done" : "FAILED");
 }
 
+static uint32_t
+cpufreq_live_mhz(uint32_t domain)
+{
+	if (domain >= EPSS_DOMAINS || cpufreq_base[domain] == 0 || cpufreq_rows[domain] == 0) {
+		return 0;
+	}
+	uint32_t perf_state = is_sdm845() ? OSM_PERF_STATE : EPSS_PERF_STATE;
+	uint32_t row = *(volatile uint32_t *)(cpufreq_base[domain] + perf_state) & 0x3fu;
+	if (row >= cpufreq_rows[domain]) {
+		row = cpufreq_rows[domain] - 1;
+	}
+	return cpufreq_mhz_table[domain][row];
+}
+
+SYSCTL_DECL(_kern_hakios);
+static int
+hakios_perf_sysctl SYSCTL_HANDLER_ARGS
+{
+	(void)oidp; (void)arg1; (void)arg2;
+	struct hakios_health_snapshot snap;
+	hakios_health_read(&snap);
+	int soc = snap.battery.sample_valid ? snap.battery.soc : -1;
+	int temp_mc = snap.thermal.sample_valid ? snap.thermal.maximum_mc : -1;
+	char buf[128];
+	int n = snprintf(buf, sizeof(buf), "cpu0_mhz=%u cpu1_mhz=%u ddr_voted=%u soc=%d temp_mc=%d",
+	    cpufreq_live_mhz(0), cpufreq_live_mhz(1), ddr_voted ? 1u : 0u, soc, temp_mc);
+	if (n < 0) n = 0;
+	if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
+	return SYSCTL_OUT(req, buf, (size_t)n + 1);
+}
+SYSCTL_PROC(_kern_hakios, OID_AUTO, perf,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    0, 0, hakios_perf_sysctl, "A", "Live CPU domain MHz, DDR vote state, battery SOC and SoC temperature");
+
+static void
+cpufreq_gov_thread(void *arg __unused, wait_result_t wr __unused)
+{
+	const ml_topology_info_t *topology = ml_get_topology_info();
+	uint32_t perf_state = is_sdm845() ? OSM_PERF_STATE : EPSS_PERF_STATE;
+	uint64_t idle_prev[MAX_CPUS] = { 0 }, then = mach_absolute_time();
+	uint32_t cur_row[EPSS_DOMAINS] = { 0 }, low_streak[EPSS_DOMAINS] = { 0 };
+
+	for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
+		if (cpufreq_rows[d] > 0) {
+			cur_row[d] = cpufreq_rows[d] - 1;
+		}
+	}
+	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
+		(void)ml_cpu_idle_time(topology->cpus[i].cpu_id, &idle_prev[i]);
+	}
+	/* Stay at top clock during the first 20 s of boot, then scale dynamically. */
+	delay_for_interval(20000, NSEC_PER_MSEC);
+	then = mach_absolute_time();
+	for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
+		(void)ml_cpu_idle_time(topology->cpus[i].cpu_id, &idle_prev[i]);
+	}
+	tell("cpufreq: dynamic governor active (50 ms interval, cpufreq=2)\n");
+	for (;;) {
+		delay_for_interval(50, NSEC_PER_MSEC);
+		uint64_t now = mach_absolute_time(), elapsed = now - then;
+		then = now;
+		if (elapsed == 0) continue;
+
+		uint32_t dom_max_busy[EPSS_DOMAINS] = { 0 };
+		for (unsigned int i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
+			uint64_t idle_now = idle_prev[i];
+			if (!ml_cpu_idle_time(topology->cpus[i].cpu_id, &idle_now)) continue;
+			uint64_t di = idle_now >= idle_prev[i] ? (idle_now - idle_prev[i]) : 0;
+			idle_prev[i] = idle_now;
+			uint32_t busy = di >= elapsed ? 0u : (uint32_t)(((elapsed - di) * 100ULL) / elapsed);
+			uint32_t d = domain_of(topology->cpus[i].phys_id);
+			if (d < EPSS_DOMAINS && busy > dom_max_busy[d]) {
+				dom_max_busy[d] = busy;
+			}
+		}
+		for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
+			if (cpufreq_base[d] == 0 || cpufreq_rows[d] <= 1) continue;
+			uint32_t want = hkcg_choose_row(cur_row[d], cpufreq_rows[d], dom_max_busy[d], &low_streak[d]);
+			if (want != cur_row[d]) {
+				*(volatile uint32_t *)(cpufreq_base[d] + perf_state) = want;
+				cur_row[d] = want;
+			}
+		}
+	}
+}
+
 void
 hakios_cpufreq_init(void)
 {
@@ -629,6 +729,12 @@ hakios_cpufreq_init(void)
 		}
 	}
 	printf("cpufreq: on core %u a loop ran at %u, now at %u\n", here, before, loop_speed());
+	if (enabled == 2) {
+		thread_t gov;
+		if (kernel_thread_start(cpufreq_gov_thread, NULL, &gov) == KERN_SUCCESS) {
+			thread_deallocate(gov);
+		}
+	}
 	/* membench has its own variable: when the boot-arg is absent, the cpufreq value (2 means on) must not start the benchmark */
 	PE_parse_boot_argn("membench", &membench, sizeof(membench));
 	if (membench == 1) {

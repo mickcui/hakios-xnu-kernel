@@ -1,0 +1,5 @@
+# Commands run by the launchd job com.hakios.demo (see com.hakios.demo.plist).
+# hakios-metal's probe with --native: only programs compiled on the phone for the chip the kernel names, one step at a
+# time, stopping at the first the GPU does not finish (the A630's kernel path has no GPU recovery yet):
+#   EXTRA="../../hakios-metal/out/ios/hakios-metal-probe" GL=1 REST=1 RC_JOBS=rc.jobs.metalnative userland/build.sh
+/redwood/bin/hakios-metal-probe --native

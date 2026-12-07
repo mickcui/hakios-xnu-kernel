@@ -50,6 +50,14 @@ void hakios_audio_set_sink(const char *name, hakios_audio_sink_t sink);
 /* The volume Darwin has set last (HAKIOS_AUDIO_SET_VOLUME): false if it has set none; *generation counts the settings. */
 bool hakios_audio_volume(uint32_t *below, bool *muted, uint32_t *generation);
 void hakios_audio_init(void);
+bool hakios_audio_is_sdm845(void);
+bool hakios_audio_probe_options(uint32_t *requested, uint32_t *after);
+void hakios_audio_sdm845_init(void);
+void hakios_audio_adsp_init(void);
+int hakios_audio_adsp_stop(void);
+uint32_t hakios_audio_adsp_panic(void);
+int hakios_camera_imx371_stop(void);
+uint32_t hakios_camera_imx371_panic(void);
 void hakios_virtio_sound_init(void);   /* boot-arg virtio_sound=1: QEMU's virtio sound device */
 void hakios_speaker_init(void);        /* boot-arg speaker_probe=N: a look at the phone's speaker amplifiers */
 void hakios_haptic_init(void);         /* boot-arg haptic=N: the phone's vibration motor (drivers/haptic/hakios.haptic.c) */

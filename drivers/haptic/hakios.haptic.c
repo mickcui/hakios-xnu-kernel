@@ -63,6 +63,12 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 extern void loader_log_putc(char c);
 
+#ifdef HAKIOS_HAPTIC_PMI8998
+extern void hakios_haptic_pmi8998_init(void);
+extern void hakios_haptic_pmi8998_quiesce(void);
+extern void hakios_haptic_pmi8998_pretend(uint32_t peak);
+#endif
+
 static vm_offset_t tlmm;
 static uint32_t level;
 static bool broken, released, leaving;
@@ -734,6 +740,10 @@ haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 void
 hakios_haptic_pretend(uint32_t peak)
 {
+#ifdef HAKIOS_HAPTIC_PMI8998
+	hakios_haptic_pmi8998_pretend(peak);
+	return;
+#endif
 	uint64_t now = now_us();
 
 	if (peak <= SILENT_BELOW) {
@@ -984,6 +994,10 @@ haptic_thread(__unused void *parameter, __unused wait_result_t result)
 void
 hakios_haptic_init(void)
 {
+#ifdef HAKIOS_HAPTIC_PMI8998
+	hakios_haptic_pmi8998_init();
+	return;
+#endif
 	thread_t thread;
 
 	if (!PE_parse_boot_argn("haptic", &level, sizeof(level)) || level == 0) {
@@ -1001,6 +1015,10 @@ hakios_haptic_init(void)
 void
 hakios_haptic_quiesce(void)
 {
+#ifdef HAKIOS_HAPTIC_PMI8998
+	hakios_haptic_pmi8998_quiesce();
+	return;
+#endif
 	if (released && tlmm != 0) {
 		leaving = true;
 		reset_pin(false);

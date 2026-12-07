@@ -1,5 +1,5 @@
 /*
- * The phone's UFS host controller, driven from this kernel -- read only, next to UEFI's driver.
+ * The phone's UFS host controller, driven from this kernel, next to UEFI's driver.
  *
  * Reading the storage through the loader (hakios.ufs.c) is one request at a time: Qualcomm's
  * UFSDxe reads synchronously on core 0, and its transfer request list has room for one request
@@ -19,7 +19,7 @@
  * touched; IS and UTRLCNR are only read. UTRLCLR is written only to clear this kernel's own
  * slots when they do not finish at the end.
  *
- * Read only by construction: a command is made in a buffer of its own, and only one that passes
+ * Current loader offers are read-only. A command is made in a buffer of its own, and only one that passes
  * ufshc_permitted() is ever written into a slot; what the slot then holds is read back and must
  * be the same and pass again before the doorbell is rung. The whitelist checks three things of
  * every command: the SCSI operation (READ(10)/READ(16), TEST UNIT READY, REQUEST SENSE, INQUIRY,
@@ -29,7 +29,8 @@
  * the device), and only those reads are allowed to go to now (ufshc_set_luns: LUN 0, where the
  * Darwin volume is, unless a comparison with the loader's reads asks for more). A read's length in
  * the CDB must be what the UPIU expects. It is tried at the probe on made-up commands that must
- * pass or be refused. This file builds READ(10) and TEST UNIT READY only.
+ * pass or be refused. The separate mutation path validates the qualified extent and the slot's
+ * CDB, DMA descriptors and byte count at its doorbell. Current callers leave the extent empty.
  *
  * Every slot of this list holds a whitelisted command at all times: TEST UNIT READY until it is
  * used for a read. Slot 0 is kept for the proof that the controller does read this list: after
@@ -109,7 +110,7 @@ extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 #define UTRD_CT_UFS         (1u << 28)
 #define UTRD_DD_MASK        (3u << 25)
 #define UTRD_DD_NONE        (0u << 25)
-#define UTRD_DD_OUT         (1u << 25)          /* host to device: never */
+#define UTRD_DD_OUT         (1u << 25)          /* host to device: bounded write extent only */
 #define UTRD_DD_IN          (2u << 25)
 #define OCS_SUCCESS         0x0
 #define OCS_INVALID         0xf
@@ -130,11 +131,6 @@ extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 
 #define TIMEOUT_MS          10000
 
-struct hc_cmd {
-	uint8_t upiu[32];
-	uint32_t dw0;
-};
-
 struct hc_slot {
 	uint32_t number;                        /* in this kernel's list */
 	volatile uint32_t *utrd;                /* its descriptor (the loader's memory, not cached here) */
@@ -148,8 +144,8 @@ static vm_offset_t hc;                          /* the registers */
 static struct ufshc_loader hc_loader;
 static uint32_t hc_list_lo, hc_list_hi;         /* this kernel's list's address */
 static volatile uint32_t *hc_uefi_list;         /* UEFI's list, not cached here, only read */
-static uint64_t hc_uefi_map_pa, hc_uefi_map_size;
-static vm_offset_t hc_uefi_map_va;
+static volatile const uint8_t *hc_uefi_ucd;
+static uint64_t hc_uefi_ucd_pa;
 static struct hc_slot hc_slots[SLOTS];
 static uint32_t hc_nslots;                      /* slots 1..hc_nslots carry reads */
 static uint32_t hc_free;                        /* bit i: hc_slots[i] free */
@@ -158,6 +154,7 @@ static uint32_t hc_lun_mask = 1;                /* the logical units reads may g
 static bool hc_usable;
 static uint32_t hc_leave;                       /* ufs_native_leave=1 (a test): the list left in at the end, for the loader */
 static volatile bool hc_in, hc_closed, hc_dead;
+static volatile bool hc_mailbox_blocked;       /* firmware's idle, running list has not been verified */
 static uint32_t hc_is_in, hc_cnr_in;            /* IS and UTRLCNR when this kernel's list went in */
 static uint64_t hc_requests, hc_errors, hc_bytes, hc_wait_us, hc_refused, hc_most_in_flight, hc_proofs;
 static uint64_t hc_switch_in_count, hc_switch_out_count;
@@ -167,6 +164,8 @@ static uint64_t hc_polls, hc_slot_waits, hc_slot_wait_ticks, hc_lock_ticks, hc_f
 
 static LCK_GRP_DECLARE(hc_lck_grp, "hakios-ufshc");
 static LCK_MTX_DECLARE(hc_lock, &hc_lck_grp);
+static LCK_MTX_DECLARE(hc_write_lock, &hc_lck_grp);
+static struct ufs_writer hc_writer;
 
 SYSCTL_DECL(_kern_hakios);
 SYSCTL_QUAD(_kern_hakios, OID_AUTO, ufs_native_requests, CTLFLAG_RD | CTLFLAG_LOCKED, &hc_requests,
@@ -301,8 +300,10 @@ hc_refusal(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_comman
 		       "TEST UNIT READY with data";
 	case 0x03:      /* REQUEST SENSE */
 	case 0x12:      /* INQUIRY */
-	case 0x25:      /* READ CAPACITY(10) */
 		return NULL;
+	case 0x25:      /* READ CAPACITY(10) */
+		return dd == UTRD_DD_IN && expected == 8 && (upiu[1] & UPIU_FLAG_READ) != 0 ? NULL :
+		       "READ CAPACITY(10) without its 8-byte response";
 	case 0x9e:      /* SERVICE ACTION IN(16): READ CAPACITY(16) only */
 		return (cdb[1] & 0x1f) == 0x10 ? NULL : "a SERVICE ACTION IN other than READ CAPACITY(16)";
 	default:
@@ -326,7 +327,7 @@ ufshc_permitted(const uint8_t *upiu, uint32_t dw0)
 }
 
 static void
-hc_make_read(struct hc_cmd *c, uint8_t lun, uint8_t tag, uint32_t lba, uint32_t blocks)
+hc_make_read(struct ufs_scsi_command *c, uint8_t lun, uint8_t tag, uint32_t lba, uint32_t blocks)
 {
 	uint32_t bytes = blocks * BLOCK;
 
@@ -350,7 +351,7 @@ hc_make_read(struct hc_cmd *c, uint8_t lun, uint8_t tag, uint32_t lba, uint32_t 
 }
 
 static void
-hc_make_tur(struct hc_cmd *c, uint8_t lun, uint8_t tag)
+hc_make_tur(struct ufs_scsi_command *c, uint8_t lun, uint8_t tag)
 {
 	bzero(c, sizeof(*c));
 	c->upiu[0] = UPIU_COMMAND;
@@ -438,7 +439,7 @@ hc_whitelist_selftest(void)
 	}
 	/* and what this file makes */
 	{
-		struct hc_cmd c;
+		struct ufs_scsi_command c;
 
 		hc_make_read(&c, 0, 1, 12345, 64);
 		right &= hc_refusal(c.upiu, c.dw0, 1u << 0, false) == NULL;
@@ -473,12 +474,38 @@ hc_put(volatile uint32_t *to, const void *from, uint32_t bytes)
  * buffer, the descriptor -- only a command the whitelist passes, and only if what the slot then
  * holds is the same and passes again.
  */
-static int
-hc_place(struct hc_slot *s, const struct hc_cmd *c, uint32_t bytes)
+/* BEGIN UFS controller command submission */
+static struct ufs_scsi_command
+hc_slot_command(const struct hc_slot *s)
 {
-	uint32_t n = 0, back[8];
+	struct ufs_scsi_command command;
+	uint32_t words[sizeof(command.upiu) / sizeof(uint32_t)];
 
-	if (!ufshc_permitted(c->upiu, c->dw0)) {
+	for (unsigned i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+		words[i] = s->ucd[i];
+	}
+	memcpy(command.upiu, words, sizeof(command.upiu));
+	command.dw0 = s->utrd[0];
+	return command;
+}
+
+static bool
+hc_command_allowed(const struct ufs_scsi_command *command, uint32_t bytes, bool mutation)
+{
+	if (!mutation) {
+		return ufshc_permitted(command->upiu, command->dw0);
+	}
+	uint8_t lun = command->upiu[2];
+	return lun < 8 && (hc_lun_mask & (1u << lun)) && bytes <= hc_slot_buffer &&
+	       ufs_write_command_allowed(&hc_loader.write_range, command, bytes);
+}
+
+static int
+hc_place(struct hc_slot *s, const struct ufs_scsi_command *c, uint32_t bytes, bool mutation)
+{
+	uint32_t n = 0;
+
+	if (!hc_command_allowed(c, bytes, mutation)) {
 		return EPERM;
 	}
 	hc_put(s->ucd, c->upiu, sizeof(c->upiu));
@@ -504,11 +531,9 @@ hc_place(struct hc_slot *s, const struct hc_cmd *c, uint32_t bytes)
 	s->utrd[6] = ((UCD_RESPONSE / 4) << 16) | (UCD_RESPONSE / 4);   /* response: offset, length in dwords */
 	s->utrd[7] = ((UCD_PRDT / 4) << 16) | n;                        /* PRD table: offset in dwords, entries */
 	__asm__ volatile ("dsb sy" ::: "memory");
-	for (int i = 0; i < 8; i++) {
-		back[i] = s->ucd[i];
-	}
-	if (memcmp(back, c->upiu, sizeof(back)) != 0 || s->utrd[0] != c->dw0 ||
-	    !ufshc_permitted((const uint8_t *)back, s->utrd[0])) {
+	struct ufs_scsi_command back = hc_slot_command(s);
+	if (memcmp(back.upiu, c->upiu, sizeof(back.upiu)) != 0 || back.dw0 != c->dw0 ||
+	    !hc_command_allowed(&back, bytes, mutation)) {
 		hc_say("ufs: native: slot %u does not hold what was put in it: not rung\n", s->number);
 		hc_refused++;
 		return EPERM;
@@ -516,26 +541,65 @@ hc_place(struct hc_slot *s, const struct hc_cmd *c, uint32_t bytes)
 	return 0;
 }
 
+static bool
+hc_mutation_slot_matches(const struct hc_slot *s, const struct ufs_scsi_command *command, uint32_t bytes)
+{
+	struct ufs_scsi_command back = hc_slot_command(s);
+	uint32_t n = (bytes + PRD_MAX - 1) / PRD_MAX;
+
+	if (!hc_command_allowed(&back, bytes, true) || back.upiu[3] != s->number || back.dw0 != command->dw0 ||
+	    memcmp(back.upiu, command->upiu, sizeof(back.upiu)) != 0 || s->utrd[1] != 0 || s->utrd[2] != OCS_INVALID ||
+	    s->utrd[3] != 0 || s->utrd[4] != (uint32_t)s->ucd_pa || s->utrd[5] != (uint32_t)(s->ucd_pa >> 32) ||
+	    s->utrd[6] != ((UCD_RESPONSE / 4) << 16 | UCD_RESPONSE / 4) || s->utrd[7] != ((UCD_PRDT / 4) << 16 | n)) {
+		return false;
+	}
+	for (uint32_t i = 0, at = 0; i < n; i++, at += PRD_MAX) {
+		volatile const uint32_t *prd = s->ucd + (UCD_PRDT + 16 * i) / 4;
+		uint64_t pa = s->data_pa + at;
+		uint32_t len = MIN(bytes - at, PRD_MAX);
+
+		if (prd[0] != (uint32_t)pa || prd[1] != (uint32_t)(pa >> 32) || prd[2] != 0 || prd[3] != len - 1) {
+			return false;
+		}
+	}
+	return true;
+}
+
 /* The doorbell: only while this kernel's list is the one in, running, and the loader not taking it back */
 static int
-hc_ring(struct hc_slot *s)
+hc_ring(struct hc_slot *s, const struct ufs_scsi_command *mutation, uint32_t bytes)
 {
 	uint32_t bit = 1u << s->number;
 	boolean_t istate;
-	bool ok;
+	int error = ENXIO;
 
 	lck_mtx_lock(&hc_lock);
 	istate = ml_set_interrupts_enabled(FALSE);
-	ok = hc_in && !hc_closed && !hc_dead && *hc_loader.take_back == 0 &&
+	if (hc_in && !hc_closed && !hc_dead && *hc_loader.take_back == 0 &&
 	    hc_read(UFSHC_UTRLBA) == hc_list_lo && hc_read(UFSHC_UTRLBAU) == hc_list_hi &&
-	    (hc_read(UFSHC_UTRLRSR) & 1) != 0 && (hc_read(UFSHC_UTRLDBR) & bit) == 0;
-	if (ok) {
-		hc_write(UFSHC_UTRLDBR, bit);
+	    (hc_read(UFSHC_UTRLRSR) & 1) != 0 && (hc_read(UFSHC_UTRLDBR) & bit) == 0) {
+		bool allowed;
+
+		if (mutation != NULL) {
+			allowed = hc_mutation_slot_matches(s, mutation, bytes);
+		} else {
+			struct ufs_scsi_command back = hc_slot_command(s);
+			allowed = back.upiu[3] == s->number && hc_refusal(back.upiu, back.dw0, hc_lun_mask, false) == NULL;
+		}
+		if (!allowed) {
+			error = EPERM;
+		} else if (*hc_loader.take_back == 0 && hc_read(UFSHC_UTRLBA) == hc_list_lo &&
+		    hc_read(UFSHC_UTRLBAU) == hc_list_hi && (hc_read(UFSHC_UTRLRSR) & 1) != 0 &&
+		    (hc_read(UFSHC_UTRLDBR) & bit) == 0) {
+			hc_write(UFSHC_UTRLDBR, bit);
+			error = 0;
+		}
 	}
 	ml_set_interrupts_enabled(istate);
 	lck_mtx_unlock(&hc_lock);
-	return ok ? 0 : ENXIO;
+	return error;
 }
+/* END UFS controller command submission */
 
 /*
  * ufs_native_hang=N (a test of the loader's side): once N reads are done, the thread that has just
@@ -698,6 +762,12 @@ hc_complete(struct hc_slot *s, const char *what, bool tur)
 		}
 		return EIO;
 	}
+	/* Response UPIU underflow/overflow and residual count (Linux v6.12 include/ufs/ufs.h). */
+	if (!tur && ((r[1] & 0x60) || r[12] || r[13] || r[14] || r[15])) {
+		os_atomic_inc(&hc_errors, relaxed);
+		hc_say("ufs: native: slot %u (%s): incomplete data transfer\n", s->number, what);
+		return EIO;
+	}
 	return 0;
 }
 
@@ -743,13 +813,65 @@ hc_give(struct hc_slot *s)
 	lck_mtx_unlock(&hc_lock);
 }
 
+/* BEGIN UFS capacity decoder */
+static int
+hc_decode_capacity(const uint8_t *data, uint64_t *blocks, uint32_t *block_size)
+{
+	uint32_t last = (uint32_t)data[0] << 24 | (uint32_t)data[1] << 16 | (uint32_t)data[2] << 8 | data[3];
+	uint32_t size = (uint32_t)data[4] << 24 | (uint32_t)data[5] << 16 | (uint32_t)data[6] << 8 | data[7];
+
+	/* The sentinel requires READ CAPACITY(16). This path is limited to READ(10) and 4 KiB LBAs. */
+	if (last == 0 || last == UINT32_MAX || size != BLOCK) {
+		return EINVAL;
+	}
+	*blocks = (uint64_t)last + 1;
+	*block_size = size;
+	return 0;
+}
+/* END UFS capacity decoder */
+
+int
+ufshc_read_capacity(uint8_t lun, uint64_t *blocks, uint32_t *block_size)
+{
+	struct hc_slot *s = hc_take(true);
+	struct ufs_scsi_command cmd = { .dw0 = UTRD_CT_UFS | UTRD_DD_IN };
+	int error;
+
+	if (s == NULL) {
+		return ENXIO;
+	}
+	cmd.upiu[0] = UPIU_COMMAND;
+	cmd.upiu[1] = UPIU_FLAG_READ;
+	cmd.upiu[2] = lun;
+	cmd.upiu[3] = (uint8_t)s->number;
+	cmd.upiu[15] = 8;
+	cmd.upiu[16] = 0x25;          /* SPC READ CAPACITY(10), PMI=0 */
+	bzero(s->data, 8);
+	FlushPoC_DcacheRegion((vm_offset_t)s->data, 8);
+	error = hc_place(s, &cmd, 8, false);
+	if (error == 0) {
+		error = hc_ring(s, NULL, 0);
+	}
+	if (error == 0) {
+		error = hc_complete(s, "READ CAPACITY(10)", false);
+	}
+	if (error == 0) {
+		FlushPoC_DcacheRegion((vm_offset_t)s->data, 8);
+		error = hc_decode_capacity(s->data, blocks, block_size);
+	}
+	if (error != ETIMEDOUT) {
+		hc_give(s);
+	}
+	return error;
+}
+
 /*
  * Bytes [offset, offset + len) of logical unit lun into dst: the blocks that cover them, a slot's
  * buffer at a time, with as many slots in flight at once as are free (at least one), the wanted
  * bytes copied out of each as it is done.
  */
-int
-ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
+static int
+hc_read_extent(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
 {
 	struct {
 		struct hc_slot *slot;
@@ -762,13 +884,16 @@ ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
 	if (!hc_usable || !hc_in || hc_dead || hc_closed) {
 		return ENXIO;
 	}
+	if (offset > (uint64_t)UINT32_MAX * BLOCK || len > (uint64_t)UINT32_MAX * BLOCK - offset) {
+		return EINVAL;
+	}
 	while ((len > 0 && error == 0) || head != tail) {
 		/* as many more reads as there are free slots (and one, waiting for it, if none is in flight) */
 		while (len > 0 && error == 0 && tail - head < SLOTS) {
 			uint64_t first = offset / BLOCK, skip = offset % BLOCK;
 			uint64_t blocks = (skip + len + BLOCK - 1) / BLOCK, take;
 			struct hc_slot *s = hc_take(head == tail);
-			struct hc_cmd c;
+			struct ufs_scsi_command c;
 			int e;
 
 			if (s == NULL) {
@@ -792,9 +917,9 @@ ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
 			hc_make_read(&c, lun, (uint8_t)s->number, (uint32_t)first, (uint32_t)blocks);
 			/* nothing of the buffer is left in a cache to be written back over what the controller writes */
 			FlushPoC_DcacheRegion((vm_offset_t)s->data, (size_t)blocks * BLOCK);
-			e = hc_place(s, &c, (uint32_t)blocks * BLOCK);
+			e = hc_place(s, &c, (uint32_t)blocks * BLOCK, false);
 			if (e == 0) {
-				e = hc_ring(s);
+				e = hc_ring(s, NULL, 0);
 			}
 			if (e == 0 && hc_hang_after != 0 && hc_requests >= hc_hang_after &&
 			    os_atomic_cmpxchg(&hc_hanging, 0, 1, relaxed)) {
@@ -843,24 +968,127 @@ ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
 	return error;
 }
 
+int
+ufshc_read(uint8_t lun, uint64_t offset, uint8_t *dst, uint64_t len)
+{
+	if (hc_writer.submit == NULL) {
+		return hc_read_extent(lun, offset, dst, len);
+	}
+	lck_mtx_lock(&hc_write_lock);
+	int error = hc_read_extent(lun, offset, dst, len);
+	lck_mtx_unlock(&hc_write_lock);
+	return error;
+}
+
+/* BEGIN UFS controller mutation transport */
+static int
+hc_submit_mutation(__unused void *arg, const struct ufs_scsi_command *source, const uint8_t *data, size_t bytes)
+{
+	if (bytes > hc_slot_buffer || ((data != NULL) != (bytes != 0)) ||
+	    !hc_command_allowed(source, (uint32_t)bytes, true)) {
+		return EPERM;
+	}
+	struct hc_slot *s = hc_take(true);
+	if (s == NULL) {
+		return ENXIO;
+	}
+	struct ufs_scsi_command command = *source;
+	command.upiu[3] = (uint8_t)s->number;
+	if (bytes != 0) {
+		/* The controller owns the slot until verified completion. A caller's
+		 * buffer may be released even if the transfer has to be quarantined. */
+		memcpy(s->data, data, bytes);
+		FlushPoC_DcacheRegion((vm_offset_t)s->data, bytes);
+	}
+	int error = hc_place(s, &command, (uint32_t)bytes, true);
+	if (error == 0) {
+		error = hc_ring(s, &command, (uint32_t)bytes);
+	}
+	if (error == 0) {
+		error = hc_complete(s, bytes != 0 ? "WRITE" : "SYNCHRONIZE CACHE", false);
+	}
+	if (error != 0) {
+		hc_off();
+	}
+	if (error != ETIMEDOUT) {
+		hc_give(s);
+	}
+	return error;
+}
+/* END UFS controller mutation transport */
+
+int
+ufshc_arm_write_range(const struct ufs_write_range *range)
+{
+	int error;
+
+	if (range == NULL || range->block_count == 0) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&hc_write_lock);
+	if (!hc_usable || hc_dead || hc_closed || hc_loader.write_range.block_count != 0) {
+		lck_mtx_unlock(&hc_write_lock);
+		return EBUSY;
+	}
+	error = ufs_writer_start(&hc_writer, range, hc_slot_buffer / BLOCK, hc_submit_mutation, NULL);
+	if (error == 0) {
+		hc_loader.write_range = *range;
+	}
+	lck_mtx_unlock(&hc_write_lock);
+	return error;
+}
+
+int
+ufshc_write_blocks(uint8_t lun, uint64_t lba, const uint8_t *data, size_t bytes)
+{
+	lck_mtx_lock(&hc_write_lock);
+	int error = lun == hc_writer.range.lun ? ufs_writer_write(&hc_writer, lba, data, bytes) : EROFS;
+	lck_mtx_unlock(&hc_write_lock);
+	return error;
+}
+
+int
+ufshc_sync_writes(uint8_t lun)
+{
+	lck_mtx_lock(&hc_write_lock);
+	int error = lun == hc_writer.range.lun ? ufs_writer_sync(&hc_writer) : EROFS;
+	lck_mtx_unlock(&hc_write_lock);
+	return error;
+}
+
 /* ---- the proof, and the switches ---- */
+
+/* Both UEFI descriptors are controller-owned memory outside XNU's managed pages.
+ * They are allocated independently. Use read-only accesses via separate uncached mappings. */
+static vm_offset_t
+hc_map_uefi_descriptor(uint64_t pa, uint32_t alignment)
+{
+	uint64_t page = pa & ~(uint64_t)PAGE_MASK;
+	vm_offset_t va;
+
+	if (pa == 0 || (pa & (alignment - 1)) != 0 || page > UINT64_MAX - PAGE_MASK ||
+	    pmap_valid_address(page) || pmap_valid_address(page + PAGE_MASK)) {
+		return 0;
+	}
+	va = ml_io_map_unmappable((vm_offset_t)page, PAGE_SIZE, VM_WIMG_WCOMB);
+	return va == 0 ? 0 : va + (vm_offset_t)(pa - page);
+}
 
 /* UEFI's slot 0 holds a read (what the controller would run were it to take no notice of this list) */
 static const char *
 hc_uefi_slot0(uint8_t *upiu, uint32_t *dw0)
 {
 	uint64_t ucd = (uint64_t)hc_uefi_list[5] << 32 | hc_uefi_list[4];
-	volatile const uint8_t *u;
 
 	*dw0 = hc_uefi_list[0];
-	if (ucd < hc_uefi_map_pa || ucd + 32 > hc_uefi_map_pa + hc_uefi_map_size) {
+	if (hc_uefi_ucd == NULL || ucd != hc_uefi_ucd_pa) {
 		return "UEFI's command descriptor is not where it was";
 	}
-	u = (volatile const uint8_t *)(hc_uefi_map_va + (ucd - hc_uefi_map_pa));
 	for (int i = 0; i < 32; i++) {
-		upiu[i] = u[i];
+		upiu[i] = hc_uefi_ucd[i];
 	}
-	return hc_refusal(upiu, *dw0, 0xff, true) == NULL ? NULL : "UEFI's slot 0 does not hold a read";
+	return (upiu[16] == 0x28 || upiu[16] == 0x88) && hc_refusal(upiu, *dw0, 0xff, true) == NULL ?
+	       NULL : "UEFI's slot 0 does not hold a read";
 }
 
 /* This kernel's slot 0: TEST UNIT READY rung, and its status must come back in this list */
@@ -868,14 +1096,17 @@ static int
 hc_prove(void)
 {
 	struct hc_slot *s = &hc_slots[SLOT_PROOF];
-	struct hc_cmd c;
+	struct ufs_scsi_command c;
 	uint32_t ocs;
 	int e;
 
+	if (hc_lun_mask == 0) {
+		return EINVAL;
+	}
 	hc_make_tur(&c, (uint8_t)__builtin_ctz(hc_lun_mask), SLOT_PROOF);
-	e = hc_place(s, &c, 0);
+	e = hc_place(s, &c, 0, false);
 	if (e == 0) {
-		e = hc_ring(s);
+		e = hc_ring(s, NULL, 0);
 	}
 	if (e == 0) {
 		e = hc_complete(s, "the proof's TEST UNIT READY", true);
@@ -905,9 +1136,13 @@ struct hc_put_back_result {
 static void
 hc_put_back(struct hc_put_back_result *r)
 {
+	uint32_t lo = hc_read(UFSHC_UTRLBA), hi = hc_read(UFSHC_UTRLBAU);
 	uint64_t t;
 
 	bzero(r, sizeof(*r));
+	if (lo != hc_list_lo || hi != hc_list_hi) {
+		goto status;
+	}
 	for (t = mach_absolute_time(); (r->db_before = hc_read(UFSHC_UTRLDBR)) != 0 && hc_us_since(t) < 1000000;) {
 		__builtin_arm_yield();
 	}
@@ -918,25 +1153,33 @@ hc_put_back(struct hc_put_back_result *r)
 			__builtin_arm_yield();
 		}
 	}
-	/* the completion notifications this kernel's requests left: exactly those bits, written with ones */
-	r->cnr_ours = hc_read(UFSHC_UTRLCNR) & ~hc_cnr_in;
-	if (r->cnr_ours != 0) {
-		hc_write(UFSHC_UTRLCNR, r->cnr_ours);
+	if (hc_read(UFSHC_UTRLDBR) != 0 || hc_read(UFSHC_UTRLBA) != lo || hc_read(UFSHC_UTRLBAU) != hi) {
+		goto status;
 	}
 	hc_write(UFSHC_UTRLRSR, 0);
 	for (t = mach_absolute_time(); (hc_read(UFSHC_UTRLRSR) & 1) && hc_us_since(t) < 5000;) {
 		__builtin_arm_yield();
 	}
+	if ((hc_read(UFSHC_UTRLRSR) & 1) || hc_read(UFSHC_UTRLDBR) != 0) {
+		goto status;
+	}
+	/* Completion indications from the requests on our stopped list. */
+	r->cnr_ours = hc_read(UFSHC_UTRLCNR) & ~hc_cnr_in;
+	if (r->cnr_ours != 0) {
+		hc_write(UFSHC_UTRLCNR, r->cnr_ours);
+	}
 	hc_write(UFSHC_UTRLBA, hc_loader.uefi_lo);
 	hc_write(UFSHC_UTRLBAU, hc_loader.uefi_hi);
 	hc_write(UFSHC_UTRLRSR, 1);
+status:
 	r->lo = hc_read(UFSHC_UTRLBA);
 	r->hi = hc_read(UFSHC_UTRLBAU);
 	r->rsr = hc_read(UFSHC_UTRLRSR);
 	r->db = hc_read(UFSHC_UTRLDBR);
 	r->is = hc_read(UFSHC_IS);
 	r->cnr = hc_read(UFSHC_UTRLCNR);
-	r->ok = r->lo == hc_loader.uefi_lo && r->hi == hc_loader.uefi_hi && (r->rsr & 1);
+	r->ok = r->lo == hc_loader.uefi_lo && r->hi == hc_loader.uefi_hi && (r->rsr & 1) && r->db == 0;
+	hc_mailbox_blocked = !r->ok;
 	if (r->ok) {
 		*hc_loader.list_in = 0;
 		(*hc_loader.switched_out)++;
@@ -953,10 +1196,10 @@ hc_put_back_print(const char *why, const struct hc_put_back_result *r, bool late
 		say("ufs: native: %s: doorbell %08x did not clear in 1 s: this kernel's slots cleared (UTRLCLR), doorbell "
 		    "then %08x\n", why, r->db_before, r->db_after_clear);
 	}
-	say("ufs: native: %s: transfer list %s UEFI's %08x:%08x (run %u, doorbell %08x; IS %08x, at the switch %08x; "
-	    "completion %08x after clearing this kernel's %08x, at the switch %08x%s)\n", why, r->ok ? "back to" :
-	    "NOT BACK TO", r->hi, r->lo, r->rsr, r->db, r->is, hc_is_in, r->cnr, r->cnr_ours, hc_cnr_in,
-	    r->cnr == hc_cnr_in ? ", as it was" : ", NOT AS IT WAS");
+	say("ufs: native: %s: transfer list %s UEFI's %08x:%08x (run %u, doorbell %08x)\n",
+	    why, r->ok ? "back to" : "NOT BACK TO", r->hi, r->lo, r->rsr, r->db);
+	say("ufs: native: handback IS %08x (was %08x), CNR %08x (was %08x, cleared %08x)\n",
+	    r->is, hc_is_in, r->cnr, hc_cnr_in, r->cnr_ours);
 }
 
 /*
@@ -980,6 +1223,10 @@ ufshc_switch_in(bool prove)
 	if (hc_in) {
 		lck_mtx_unlock(&hc_lock);
 		return 0;
+	}
+	if (hc_mailbox_blocked) {
+		lck_mtx_unlock(&hc_lock);
+		return EIO;
 	}
 	istate = ml_set_interrupts_enabled(FALSE);
 	if (*hc_loader.take_back != 0) {
@@ -1014,6 +1261,7 @@ ufshc_switch_in(bool prove)
 			no = "the list did not stop";
 			hc_write(UFSHC_UTRLRSR, 1);     /* (UEFI's list, running, as it was) */
 		} else {
+			hc_mailbox_blocked = true;
 			hc_write(UFSHC_UTRLBA, hc_list_lo);
 			hc_write(UFSHC_UTRLBAU, hc_list_hi);
 			hc_write(UFSHC_UTRLRSR, 1);
@@ -1037,6 +1285,9 @@ ufshc_switch_in(bool prove)
 	lck_mtx_unlock(&hc_lock);
 	if (undone) {
 		hc_put_back_print("undoing", &undo, false);
+		if (!undo.ok) {
+			hc_off();
+		}
 	}
 	if (no != NULL) {
 		hc_say("ufs: native: this kernel's list not put in: %s (list %08x:%08x, doorbell %08x, run %08x, HCS %08x; UEFI's "
@@ -1069,7 +1320,7 @@ ufshc_switch_out(const char *why)
 	lck_mtx_lock(&hc_lock);
 	if (!hc_in) {
 		lck_mtx_unlock(&hc_lock);
-		return 0;
+		return hc_mailbox_blocked ? EIO : 0;
 	}
 	hc_in = false;                          /* nothing more is rung */
 	wakeup(&hc_free);
@@ -1094,7 +1345,7 @@ ufshc_switch_out(const char *why)
 bool
 ufshc_list_in(void)
 {
-	return hc_in;
+	return hc_mailbox_blocked;
 }
 
 bool
@@ -1163,6 +1414,11 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 	if (hc_slot_buffer < BLOCK || hc_slot_buffer > (4u << 20) || hc_slot_buffer % BLOCK) {
 		hc_slot_buffer = SLOT_BUFFER_DEFAULT;
 	}
+	if (loader->write_range.block_count != 0 &&
+	    ufs_writer_start(&hc_writer, &loader->write_range, hc_slot_buffer / BLOCK, hc_submit_mutation, NULL) != 0) {
+		hc_say("ufs: native: invalid or previously armed write extent\n");
+		return false;
+	}
 	PE_parse_boot_argn("ufs_native_slots", &slots, sizeof(slots));
 	if (slots < 1 || slots > SLOTS - 1) {
 		slots = SLOTS - 1;
@@ -1172,7 +1428,8 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 	if (loader->hc_pa != UFSHC_PHYS || loader->area_pa == 0 || loader->slots != SLOTS || (loader->area_pa & 0x3ff) ||
 	    loader->ucd_size < UCD_PRDT + 16 * (hc_slot_buffer / PRD_MAX + 1) || (loader->ucd_offset & 0x7f) ||
 	    (loader->ucd_size & 0x7f) || loader->ucd_offset < SLOTS * 32 ||
-	    loader->area_size < loader->ucd_offset + SLOTS * loader->ucd_size) {
+	    loader->area_size < loader->ucd_offset + (uint64_t)SLOTS * loader->ucd_size ||
+	    loader->area_pa > UINT64_MAX - loader->area_size) {
 		hc_say("ufs: native: not used: the loader offers no area for a list (or not one as expected: controller %llx, "
 		    "area %llx of %u, command descriptors at %u of %u)\n", loader->hc_pa, loader->area_pa, loader->area_size,
 		    loader->ucd_offset, loader->ucd_size);
@@ -1231,11 +1488,13 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 		no = "UEFI's transfer list is in memory this kernel manages";
 	}
 	if (no == NULL) {
-		/* UEFI's list and command descriptor (the page they are in), not cached here, only read */
-		hc_uefi_map_pa = uefi_pa & ~(uint64_t)PAGE_MASK;
-		hc_uefi_map_size = PAGE_SIZE;
-		hc_uefi_map_va = ml_io_map_unmappable((vm_offset_t)hc_uefi_map_pa, PAGE_SIZE, VM_WIMG_WCOMB);
-		hc_uefi_list = (volatile uint32_t *)(hc_uefi_map_va + (uefi_pa - hc_uefi_map_pa));
+		hc_uefi_list = (volatile uint32_t *)hc_map_uefi_descriptor(uefi_pa, 1024);
+		if (hc_uefi_list == NULL) {
+			hc_say("ufs: native: not used: invalid UEFI transfer descriptor address\n");
+			return false;
+		}
+		hc_uefi_ucd_pa = (uint64_t)hc_uefi_list[5] << 32 | hc_uefi_list[4];
+		hc_uefi_ucd = (volatile const uint8_t *)hc_map_uefi_descriptor(hc_uefi_ucd_pa, 128);
 		hc_say("ufs: native: UEFI's slot 0: %08x %08x %08x %08x %08x %08x %08x %08x\n", hc_uefi_list[0], hc_uefi_list[1],
 		    hc_uefi_list[2], hc_uefi_list[3], hc_uefi_list[4], hc_uefi_list[5], hc_uefi_list[6], hc_uefi_list[7]);
 		no = hc_uefi_slot0(uefi_upiu, &uefi_dw0);
@@ -1261,7 +1520,7 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 	hc_list_hi = (uint32_t)(loader->area_pa >> 32);
 	for (uint32_t i = 0; i < SLOTS; i++) {
 		struct hc_slot *s = &hc_slots[i];
-		struct hc_cmd c;
+		struct ufs_scsi_command c;
 
 		s->number = i;
 		s->utrd = (volatile uint32_t *)(area + 32 * i);
@@ -1280,7 +1539,7 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 			FlushPoC_DcacheRegion(data, hc_slot_buffer);
 		}
 		hc_make_tur(&c, 0, (uint8_t)i);
-		if (hc_place(s, &c, 0) != 0) {
+		if (hc_place(s, &c, 0, false) != 0) {
 			hc_say("ufs: native: not used: slot %u would not take its TEST UNIT READY\n", i);
 			return false;
 		}
@@ -1330,10 +1589,13 @@ hakios_ufs_quiesce(void)
 	}
 	hc_closed = true;
 	__asm__ volatile ("dsb sy" ::: "memory");
+	if (hc_writer.submit != NULL && !ufs_writer_clean(&hc_writer)) {
+		hc_say_late("ufs: MEDIA QUIESCENCE UNCONFIRMED: native data writes lack a verified final sync\n");
+	}
 	hc_say_late("ufs: native: at the end: entered with doorbell %08x, %u reads of this kernel's in flight, its list %s\n",
 	    hc_read(UFSHC_UTRLDBR), hc_in_flight, hc_in ? "in" : "out");
 	if (!hc_in && hc_read(UFSHC_UTRLBA) == hc_loader.uefi_lo && hc_read(UFSHC_UTRLBAU) == hc_loader.uefi_hi &&
-	    (hc_read(UFSHC_UTRLRSR) & 1)) {
+	    (hc_read(UFSHC_UTRLRSR) & 1) && hc_read(UFSHC_UTRLDBR) == 0) {
 		hc_say_late("ufs: native: at the end: UEFI's list is in (doorbell %08x)\n", hc_read(UFSHC_UTRLDBR));
 		hc_report("at the end", true);
 		return;

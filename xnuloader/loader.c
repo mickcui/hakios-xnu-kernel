@@ -10,6 +10,8 @@
  *   - exits boot services, turns the MMU off and jumps to the kernel entry
  */
 #include "efi.h"
+#include "ramonly.h"          /* separate LOADER_RAM_ONLY=1 build: no partition writes */
+#include "../xnu/files/bsd/sys/hakios.display_trace.h"
 #include "identity.h"         /* who Darwin shall think we are: from the iPhone's own device tree (mkidentity.py) */
 
 /* ------------------------------------------------------------------------ */
@@ -261,6 +263,7 @@ clean_dcache(uint64_t start, uint64_t end)
 /* ------------------------------------------------------------------------ */
 /* Log persistence: raw write to a GPT partition (phone only)               */
 
+#if !LOADER_RAM_ONLY
 static efi_block_io *
 find_log_partition(void)
 {
@@ -296,6 +299,7 @@ find_log_partition(void)
 	BS->free_pool(handles);
 	return NULL;
 }
+#endif
 
 /*
  * The "staged" buffer holds the loader log followed by the kernel log of the
@@ -312,7 +316,9 @@ static uint8_t block_buffer[BLOCK_BUFFER_SIZE] __attribute__((aligned(0x2000)));
  * mailbox buffer, and a read-back landing in it while the kernel runs on the other core would
  * overwrite data the kernel is still copying out of it.
  */
+#if !LOADER_RAM_ONLY
 static uint8_t log_verify[sizeof(out_buf) + 8192] __attribute__((aligned(0x2000)));
+#endif
 static const char *staged_data = out_buf;   /* what "upload" sends: normally the log in out_buf */
 static uint64_t staged_len;
 
@@ -347,6 +353,11 @@ static void hc_take_back(const char *when);
 static void
 write_logs(const char *klog, uint64_t klog_len)
 {
+#if LOADER_RAM_ONLY
+	/* Still serve exactly the same staged log over USB, including hang/return logs.
+	 * No partition lookup, Block I/O write, flush, or verification read. */
+	compose_logs(klog, klog_len);
+#else
 	efi_block_io *bio = find_log_partition();
 
 	compose_logs(klog, klog_len);
@@ -393,6 +404,7 @@ write_logs(const char *klog, uint64_t klog_len)
 	print("log: %d bytes written to logdump (%x), read back %s (%x)\n", len, ws,
 	    EFI_ERROR(ws) ? "not tried" : same ? "the same" : "DIFFERENT", rs);
 	compose_logs(klog, klog_len);
+#endif
 }
 
 static void
@@ -919,6 +931,7 @@ struct kernel_live {
 	uint64_t stop;                  /* ours to write: the host wants the run to end ("oem stop") */
 	uint64_t magic2;                /* "XNULIVE2": the kernel is new enough to have what follows */
 	uint64_t sound;                 /* (a virtual address too) the same for a recording of the sound */
+	uint64_t magic3, display_trace; /* additive XNULIVE3; display_trace is a virtual descriptor address */
 };
 
 /*
@@ -982,6 +995,8 @@ static int charger_enabled;
 /* The screen recording the last kernel left in memory, if it made one ("oem recording" stages it). */
 static const char *recording_data;
 static uint64_t recording_len;
+static const char *display_trace_data;
+static uint64_t display_trace_len;
 /* ... and the recording of the sound ("oem sound"). */
 static const char *sound_data;
 static uint64_t sound_len;
@@ -1542,6 +1557,9 @@ ufs_survey(void)
 #define BLOCK_OP_WRITE_FAST 2u
 #define BLOCK_OP_FLUSH     3u                          /* the write partition's cache to the flash; one block in bounds */
 #define BLOCK_CAN_FAST     1u
+#define BLOCK_UFS_N1       1u                          /* native UFS read-only diagnostic mailbox */
+#define BLOCK_UFS_N2       2u                          /* also permits publishing read-only slices */
+#define BLOCK_UFS_N5_BOUNDED_WRITE 4u                  /* permits N5.2 64 KiB darwin +10 GiB scratch self-test (no EFI writes) */
 
 /*
  * The one partition a write may reach, and from which of its blocks. darwin is the port's own
@@ -1592,6 +1610,7 @@ struct loader_block {
 	uint32_t write_part_plus_one;
 	uint32_t write_caps;                   /* BLOCK_CAN_FAST; zero from a loader before it, which a kernel reads as none */
 	uint64_t write_first;
+	uint32_t flags;
 	/* written by the kernel: what it wants, then request is advanced */
 	struct {
 		volatile uint32_t request;
@@ -1642,7 +1661,72 @@ static efi_block_io *block_bios[BLOCK_MAX_PARTS];
 static int block_enabled;
 static int block_write_requested;       /* ufs_write=1 on the command line */
 static int block_write_part = -1;       /* the only partition a write may reach; -1: none, writes refused */
+static uint64_t block_write_first, block_write_blocks;
+static uint32_t block_write_media_id;
+static int block_write_failed;          /* a failed write or flush revokes writes for the rest of the run */
 static uint64_t block_writes, block_writes_refused, block_write_bytes;
+
+#if !LOADER_RAM_ONLY
+/* BEGIN UFS mailbox write arguments */
+static int
+block_write_args(const char *cmdline, uint64_t *floor)
+{
+	static const char write_key[] = "ufs_write=", floor_key[] = "ufs_data_first=";
+	int write_seen = 0, data_seen = 0, enabled = 0;
+	uint64_t first = 0;
+
+	for (const char *token = cmdline; *token;) {
+		const char *end = token;
+		while (*end && *end != ' ') {
+			end++;
+		}
+		size_t length = (size_t)(end - token);
+		if (length >= sizeof(write_key) - 1 && memcmp(token, write_key, sizeof(write_key) - 1) == 0) {
+			char value = token[sizeof(write_key) - 1];
+			if (write_seen++ || length != sizeof(write_key) || (value != '0' && value != '1')) {
+				return 0;
+			}
+			enabled = value == '1';
+		} else if (length >= sizeof(floor_key) - 1 && memcmp(token, floor_key, sizeof(floor_key) - 1) == 0) {
+			const char *value = token + sizeof(floor_key) - 1;
+			unsigned base = 10;
+
+			if (data_seen++) {
+				return 0;
+			}
+			if (end - value >= 2 && value[0] == '0' && (value[1] == 'x' || value[1] == 'X')) {
+				base = 16;
+				value += 2;
+			}
+			if (value == end) {
+				return 0;
+			}
+			for (; value < end; value++) {
+				int ch = (unsigned char)*value;
+				unsigned digit;
+				if (ch >= '0' && ch <= '9') {
+					digit = (unsigned)(ch - '0');
+				} else if (base == 16 && (ch | 0x20) >= 'a' && (ch | 0x20) <= 'f') {
+					digit = (unsigned)((ch | 0x20) - 'a' + 10);
+				} else {
+					return 0;
+				}
+				if (first > (UINT64_MAX - digit) / base) {
+					return 0;
+				}
+				first = first * base + digit;
+			}
+		}
+		token = *end ? end + 1 : end;
+	}
+	if (first != 0 && first < BLOCK_WRITE_FIRST) {
+		return 0;
+	}
+	*floor = first != 0 ? first : BLOCK_WRITE_FIRST;
+	return enabled;
+}
+/* END UFS mailbox write arguments */
+#endif
 
 /* the bytes of a device path before its end node */
 static uint64_t
@@ -1663,15 +1747,57 @@ device_path_bytes(const efi_device_path *dp)
 }
 
 /*
- * A unit's device path, a node at a time ("ufs: unit N: path TYPE.SUBTYPE[data] ..."), and its
- * logical unit number if a UFS node (messaging, subtype 0x19: target, then LUN) says it.
+ * Decode a single ordinary LUN from the UEFI messaging device path (§10.3.4,
+ * SCSI and UFS). Fajita U-Boot uses the SCSI node (see 2026-11-08 125420-run.log).
+ * The ordinal of the EFI handle is not the LUN.
  */
+/* BEGIN EFI storage LUN decoder */
+static uint8_t
+device_path_lun(const uint8_t *path, uint64_t bytes)
+{
+	uint8_t lun = 0xff;
+
+	while (bytes >= 4) {
+		uint32_t len = path[2] | (uint32_t)path[3] << 8;
+
+		if (len < 4 || len > bytes) {
+			return 0xff;
+		}
+		if (path[0] == 3 && (path[1] == 2 || path[1] == 0x19)) {
+			uint8_t candidate;
+
+			if (lun != 0xff) {
+				return 0xff;
+			}
+			if (path[1] == 2) {
+				if (len != 8 || path[4] != 0 || path[5] != 0 || path[7] != 0) {
+					return 0xff;
+				}
+				candidate = path[6];
+			} else {
+				if (len != 6 || path[4] != 0) {
+					return 0xff;
+				}
+				candidate = path[5];
+			}
+			if (candidate >= 8) {
+				return 0xff;
+			}
+			lun = candidate;
+		}
+		path += len;
+		bytes -= len;
+	}
+	return bytes == 0 ? lun : 0xff;
+}
+/* END EFI storage LUN decoder */
+
 static uint8_t
 device_path_print(uint64_t unit, const efi_device_path *dp)
 {
 	const uint8_t *p = (const uint8_t *)dp;
 	uint64_t n = 0, total = device_path_bytes(dp);
-	uint8_t lun = 0xff;
+	uint8_t lun = device_path_lun(p, total);
 
 	print("ufs: unit %d: path", unit);
 	while (n < total) {
@@ -1682,9 +1808,6 @@ device_path_print(uint64_t unit, const efi_device_path *dp)
 			print("%s%x", (uint64_t)p[n + i] < 16 ? "0" : "", (uint64_t)p[n + i]);
 		}
 		print("%s]", len > 4 + 24 ? "..." : "");
-		if (p[n] == 3 && p[n + 1] == 0x19 && len >= 6) {
-			lun = p[n + 5];
-		}
 		n += len;
 	}
 	print(lun == 0xff ? "\n" : " (LUN %d)\n", (uint64_t)lun);
@@ -1752,7 +1875,7 @@ static int
 hc_list_is_uefis(void)
 {
 	return !hc_known || (hc_rd(HC_UTRLBA) == hc_uefi_lo && hc_rd(HC_UTRLBAU) == hc_uefi_hi &&
-	       (hc_rd(HC_UTRLRSR) & 1) != 0);
+	       (hc_rd(HC_UTRLRSR) & 1) != 0 && hc_rd(HC_UTRLDBR) == 0);
 }
 
 static void
@@ -1774,6 +1897,7 @@ static void
 hc_take_back(const char *when)
 {
 	uint32_t lo, hi, rsr, db;
+	uint64_t ours = (uint64_t)(uintptr_t)hc_area;
 	uint64_t t;
 
 	if (!hc_known) {
@@ -1783,9 +1907,13 @@ hc_take_back(const char *when)
 	hi = hc_rd(HC_UTRLBAU);
 	rsr = hc_rd(HC_UTRLRSR);
 	db = hc_rd(HC_UTRLDBR);
-	if (lo == hc_uefi_lo && hi == hc_uefi_hi && (rsr & 1)) {
+	if (lo == hc_uefi_lo && hi == hc_uefi_hi && (rsr & 1) && db == 0) {
 		print("ufs: %s: UEFI's transfer list is in the controller (%x), running, doorbell %x\n", when, (uint64_t)lo,
 		    (uint64_t)db);
+		return;
+	}
+	if (((uint64_t)hi << 32 | lo) != ours) {
+		print("ufs: %s: controller list not owned by XNU, or firmware list not idle and running; storage stopped\n", when);
 		return;
 	}
 	print("ufs: %s: the controller has list %x:%x (run %x, doorbell %x), not UEFI's %x:%x: taking it back\n", when,
@@ -1799,7 +1927,7 @@ hc_take_back(const char *when)
 	}
 	if (db != 0) {
 		print("ufs: %s: doorbell %x still set after 1 s\n", when, (uint64_t)db);
-		if (hc_rd(HC_UTRLBA) != hc_uefi_lo || hc_rd(HC_UTRLBAU) != hc_uefi_hi) {
+		if (hc_rd(HC_UTRLBA) == lo && hc_rd(HC_UTRLBAU) == hi) {
 			print("ufs: %s: clearing the kernel's slots (UTRLCLR)\n", when);
 			hc_wr(HC_UTRLCLR, 0);
 			for (t = READ_SYSREG(CNTVCT_EL0); (db = hc_rd(HC_UTRLDBR)) != 0 && hc_ms_since(t) < 1000;) {
@@ -1807,20 +1935,28 @@ hc_take_back(const char *when)
 			print("ufs: %s: doorbell %x after the clear\n", when, (uint64_t)db);
 		}
 	}
+	if (db != 0 || hc_rd(HC_UTRLBA) != lo || hc_rd(HC_UTRLBAU) != hi) {
+		print("ufs: %s: XNU transfer list is busy or moved; storage stopped\n", when);
+		return;
+	}
+	hc_wr(HC_UTRLRSR, 0);
+	for (t = READ_SYSREG(CNTVCT_EL0); (hc_rd(HC_UTRLRSR) & 1) && hc_ms_since(t) < 100;) {
+	}
+	if ((hc_rd(HC_UTRLRSR) & 1) || hc_rd(HC_UTRLDBR) != 0) {
+		print("ufs: %s: XNU transfer list did not stop; storage stopped\n", when);
+		return;
+	}
 	/* the completion notifications the kernel's requests left (it says what there was when its list went in) */
 	flush_dcache((uint64_t)(uintptr_t)&block_shared.kernel_native,
 	    (uint64_t)(uintptr_t)&block_shared.kernel_native + sizeof(block_shared.kernel_native));
 	if (block_shared.kernel_native.switched_in != 0) {
-		uint32_t cnr = hc_rd(HC_UTRLCNR), ours = cnr & ~block_shared.kernel_native.cnr_at_switch;
+		uint32_t cnr = hc_rd(HC_UTRLCNR), done = cnr & ~block_shared.kernel_native.cnr_at_switch;
 
-		if (ours != 0) {
-			hc_wr(HC_UTRLCNR, ours);
+		if (done != 0) {
+			hc_wr(HC_UTRLCNR, done);
 		}
 		print("ufs: %s: completion %x, at the kernel's switch %x: cleared %x, now %x\n", when, (uint64_t)cnr,
-		    (uint64_t)block_shared.kernel_native.cnr_at_switch, (uint64_t)ours, (uint64_t)hc_rd(HC_UTRLCNR));
-	}
-	hc_wr(HC_UTRLRSR, 0);
-	for (t = READ_SYSREG(CNTVCT_EL0); (hc_rd(HC_UTRLRSR) & 1) && hc_ms_since(t) < 100;) {
+		    (uint64_t)block_shared.kernel_native.cnr_at_switch, (uint64_t)done, (uint64_t)hc_rd(HC_UTRLCNR));
 	}
 	hc_wr(HC_UTRLBA, hc_uefi_lo);
 	hc_wr(HC_UTRLBAU, hc_uefi_hi);
@@ -1912,8 +2048,8 @@ block_is_darwin(const efi_partition_info *info, const efi_block_io *bio, const s
 		/* the first unit UEFI lists: this firmware's device paths say no logical unit number
 		 * (device_path_print finds no 3.19 node), so bp->lun is 0xff for every unit */
 		why = "it is not on the first logical unit";
-	} else if (bp->block_size != 4096 || bp->blocks < BLOCK_DARWIN_MIN ||
-	    info->end_lba - info->start_lba + 1 != bp->blocks) {
+	} else if (bp->block_size != 4096 || bp->blocks < BLOCK_DARWIN_MIN || info->end_lba < info->start_lba ||
+	    info->end_lba - info->start_lba != bp->blocks - 1 || bp->blocks <= block_write_first) {
 		why = "it is not 20 GiB in blocks of 4096";
 	} else if (bio->media->read_only) {
 		why = "UEFI gives it out read only";
@@ -1924,7 +2060,7 @@ block_is_darwin(const efi_partition_info *info, const efi_block_io *bio, const s
 	}
 	print("ufs: darwin (LBA %d..%d of unit 0, unique GUID %x...%x): its blocks from %d on may be written this run\n",
 	    info->start_lba, info->end_lba, (uint64_t)u[3] << 24 | (uint64_t)u[2] << 16 | (uint64_t)u[1] << 8 | u[0],
-	    (uint64_t)u[12] << 24 | (uint64_t)u[13] << 16 | (uint64_t)u[14] << 8 | u[15], BLOCK_WRITE_FIRST);
+	    (uint64_t)u[12] << 24 | (uint64_t)u[13] << 16 | (uint64_t)u[14] << 8 | u[15], block_write_first);
 	return 1;
 }
 
@@ -1943,7 +2079,8 @@ block_start(void)
 		uint64_t path_bytes;
 		uint8_t lun;
 	} units[BLOCK_MAX_UNITS];
-	uint64_t nunits = 0;
+	uint64_t nunits = 0, published_units = 0;
+	uint32_t write_candidates = 0;
 
 	memset(&block_shared, 0, sizeof(block_shared));
 	block_tables();
@@ -1983,6 +2120,12 @@ block_start(void)
 			continue;
 		}
 		ufs_name(info, bp->name, sizeof(bp->name));
+#if LOADER_WIFI_READ_ONLY
+		if (!wifi_readonly_partition(bp->name)) continue;
+#endif
+#if LOADER_UFS_READ_ONLY
+		if (!str_eq(bp->name, "darwin")) continue;
+#endif
 		bp->block_size = bio->media->block_size;
 		bp->blocks = bio->media->last_block + 1;
 		bp->start_lba = info->start_lba;
@@ -2000,8 +2143,15 @@ block_start(void)
 				}
 			}
 		}
-		if (block_write_requested && block_is_darwin(info, bio, bp)) {
-			block_write_part = (int)block_shared.parts;
+		if (!LOADER_RAM_ONLY && block_write_requested && block_is_darwin(info, bio, bp)) {
+			if (write_candidates++ == 0) {
+				block_write_part = (int)block_shared.parts;
+				block_write_blocks = bp->blocks;
+				block_write_media_id = bio->media->media_id;
+			} else {
+				block_write_part = -1;
+				print("ufs: more than one writable darwin candidate: writes disabled\n");
+			}
 		}
 		block_bios[block_shared.parts++] = bio;
 		if (block_probe_requested && bp->name[0] == 'd' && bp->name[1] == 'a' && bp->name[2] == 'r' &&
@@ -2010,10 +2160,23 @@ block_start(void)
 		}
 	}
 	BS->free_pool(handles);
+#if LOADER_UFS_READ_ONLY
+	if (block_shared.parts != 1 || block_shared.part[0].unit >= nunits ||
+	    block_shared.part[0].lun >= 8) {
+		print("ufs: N1: a unique darwin partition and explicit ordinary LUN are required\n");
+		return;
+	}
+#endif
+#if LOADER_WIFI_READ_ONLY
+	nunits = 0; /* No raw-unit handles: reads are confined to modem firmware and calibration partitions. */
+#endif
 	for (uint64_t u = 0; u < nunits; u++) {
 		struct loader_block_part *bp = &block_shared.part[block_shared.parts];
 		char *n = bp->name;
 
+#if LOADER_UFS_READ_ONLY
+		if (u != block_shared.part[0].unit) continue;
+#endif
 		n[0] = 'u', n[1] = 'n', n[2] = 'i', n[3] = 't';
 		n[4] = (char)('0' + u / 10 % 10), n[5] = (char)('0' + u % 10), n[6] = 0;
 		if (u < 10) {
@@ -2025,9 +2188,11 @@ block_start(void)
 		bp->lun = units[u].lun;
 		bp->flags = BLOCK_PART_UNIT;
 		block_bios[block_shared.parts++] = units[u].bio;
+		published_units++;
 	}
 	/* the kernel's own transfer list: this loader's area, if the controller is as UEFI keeps it */
-	if (hc_known && hc_list_is_uefis() && hc_rd(HC_UTRLDBR) == 0 && (hc_rd(HC_HCE) & 1)) {
+	if ((!LOADER_RAM_ONLY || LOADER_UFS_READ_ONLY != 0) && hc_known && hc_list_is_uefis() &&
+	    hc_rd(HC_UTRLDBR) == 0 && (hc_rd(HC_HCE) & 1)) {
 		memset(hc_area, 0, sizeof(hc_area));
 		flush_dcache((uint64_t)(uintptr_t)hc_area, (uint64_t)(uintptr_t)hc_area + sizeof(hc_area));
 		block_shared.native.hc_pa = HC_PA;
@@ -2048,20 +2213,28 @@ block_start(void)
 	/* per run, like the two above: this loader stays resident across runs, and a tally carried
 	 * over from the run before is read as this one's */
 	block_writes = block_writes_refused = block_write_bytes = 0;
-	if (block_write_part >= 0) {
+	if (!LOADER_RAM_ONLY && block_write_part >= 0) {
 		block_shared.write_part_plus_one = (uint32_t)block_write_part + 1;
-		block_shared.write_first = BLOCK_WRITE_FIRST;
+		block_shared.write_first = block_write_first;
 		block_shared.write_caps = BLOCK_CAN_FAST;
 	}
 	block_shared.magic = BLOCK_MAGIC;
 	block_shared.version = BLOCK_VERSION;
 	block_shared.size = sizeof(block_shared);
+	block_shared.flags = LOADER_UFS_READ_ONLY ? BLOCK_UFS_N1 : 0;
+	if ((LOADER_UFS_READ_ONLY >= 2 && LOADER_UFS_READ_ONLY <= 4) || LOADER_UFS_READ_ONLY == 8) {
+		block_shared.flags |= BLOCK_UFS_N2;
+	} else if (LOADER_UFS_READ_ONLY == 5 || LOADER_UFS_READ_ONLY == 6) {
+		block_shared.flags |= BLOCK_UFS_N5_BOUNDED_WRITE;
+	} else if (LOADER_UFS_READ_ONLY == 7) {
+		block_shared.flags |= BLOCK_UFS_N2 | BLOCK_UFS_N5_BOUNDED_WRITE;
+	}
 	block_shared.buffer_size = BLOCK_BUFFER_SIZE;
 	block_shared.buffer_pa = (uint64_t)(uintptr_t)block_buffer;
 	clean_dcache((uint64_t)(uintptr_t)&block_shared, (uint64_t)(uintptr_t)&block_shared + sizeof(block_shared));
 	block_enabled = 1;
 	print("ufs: block service: %d partitions and %d units, page %x, buffer %x of %d KB\n",
-	    (uint64_t)block_shared.parts - nunits, nunits, (uint64_t)(uintptr_t)&block_shared, block_shared.buffer_pa,
+	    (uint64_t)block_shared.parts - published_units, published_units, (uint64_t)(uintptr_t)&block_shared, block_shared.buffer_pa,
 	    (uint64_t)(BLOCK_BUFFER_SIZE >> 10));
 }
 
@@ -2144,6 +2317,61 @@ block_io2_probe(efi_handle h, efi_block_io *bio)
 	    t_sync * 1000000 / freq, t_issue * 1000000 / freq, returned_done, t_all * 1000000 / freq, pending);
 }
 
+#if !LOADER_RAM_ONLY
+/* BEGIN UFS mailbox write submission */
+static efi_status
+block_write_request(efi_block_io *bio, uint32_t part, uint32_t op, uint64_t lba, uint64_t count)
+{
+	efi_status status;
+	uint64_t bytes;
+
+	if (block_write_failed || block_write_part < 0 || part != (uint32_t)block_write_part ||
+	    lba < block_write_first || lba >= block_write_blocks || bio->media->read_only ||
+	    !bio->media->present || !bio->media->logical || bio->media->media_id != block_write_media_id ||
+	    bio->media->block_size != 4096 || bio->media->last_block != block_write_blocks - 1 || count == 0 ||
+	    count > block_write_blocks - lba || count > BLOCK_BUFFER_SIZE / 4096 ||
+	    (op != BLOCK_OP_WRITE && op != BLOCK_OP_WRITE_FAST && (op != BLOCK_OP_FLUSH || count != 1))) {
+		if (block_writes_refused++ < 8) {
+			print("ufs: block mutation %d at %d.. +%d of partition %d: REFUSED\n", (uint64_t)op, lba, count, (uint64_t)part);
+		}
+		return EFI_ERROR_BIT | 15;      /* EFI_ACCESS_DENIED */
+	}
+	bytes = count * 4096;
+	if (op == BLOCK_OP_FLUSH) {
+		status = bio->flush_blocks(bio);
+	} else {
+		uint64_t buffer = (uint64_t)(uintptr_t)block_buffer;
+		uint32_t want = 0;
+
+		flush_dcache(buffer, buffer + bytes);
+		if (op == BLOCK_OP_WRITE) {
+			want = ufs_crc32(block_buffer, bytes);
+		}
+		status = bio->write_blocks(bio, block_write_media_id, lba, bytes, block_buffer);
+		if (status == 0 && op == BLOCK_OP_WRITE) {
+			status = bio->flush_blocks(bio);
+			if (status == 0) {
+				status = bio->read_blocks(bio, block_write_media_id, lba, bytes, block_buffer);
+				flush_dcache(buffer, buffer + bytes);
+				if (status == 0 && ufs_crc32(block_buffer, bytes) != want) {
+					status = EFI_ERROR_BIT | 10;       /* EFI_VOLUME_CORRUPTED */
+				}
+			}
+		}
+	}
+	if (status != 0) {
+		block_write_failed = 1;
+		print("ufs: block mutation %d at %d.. +%d failed (%x); writes off for this run\n", (uint64_t)op, lba,
+		    count, status);
+	} else if (op != BLOCK_OP_FLUSH) {
+		block_writes++;
+		block_write_bytes += bytes;
+	}
+	return status;
+}
+/* END UFS mailbox write submission */
+#endif
+
 /* one request, if there is one: called from core 0's watch loop while the kernel runs */
 static void
 block_poll(void)
@@ -2165,7 +2393,17 @@ block_poll(void)
 	op = block_shared.ask.op;
 	started = READ_SYSREG(CNTVCT_EL0);
 	bytes = 0;
-	if (part < block_shared.parts && count != 0 && count <= BLOCK_BUFFER_SIZE / block_shared.part[part].block_size &&
+#if LOADER_RAM_ONLY
+	if (!ramonly_block_read(op)) {
+		s = 0x800000000000000FULL;      /* EFI_ACCESS_DENIED, even for unknown operations */
+		if (block_writes_refused++ < 8) {
+			print("RAM-ONLY: block operation %d REFUSED (no partition write/flush)\n", (uint64_t)op);
+		}
+		goto answered;
+	}
+#endif
+	if (part < block_shared.parts && block_shared.part[part].block_size != 0 && count != 0 &&
+	    count <= BLOCK_BUFFER_SIZE / block_shared.part[part].block_size &&
 	    lba < block_shared.part[part].blocks && count <= block_shared.part[part].blocks - lba) {
 		efi_block_io *bio = block_bios[part];
 
@@ -2177,56 +2415,16 @@ block_poll(void)
 			}
 			s = 0x800000000000000FULL;      /* EFI_ACCESS_DENIED */
 			bytes = 0;
-		} else if (op == BLOCK_OP_WRITE || op == BLOCK_OP_WRITE_FAST || op == BLOCK_OP_FLUSH) {
-			if (block_write_part < 0 || part != (uint32_t)block_write_part || lba < BLOCK_WRITE_FIRST) {
-				/* not darwin, or not past what the build writes from the computer: never */
-				if (block_writes_refused++ < 8) {
-					print("ufs: a write of %d blocks from %d of %s: REFUSED\n", count, lba,
-					    block_shared.part[part].name);
-				}
-				s = 0x800000000000000FULL;      /* EFI_ACCESS_DENIED */
+		}
+#if !LOADER_RAM_ONLY
+		else if (op == BLOCK_OP_WRITE || op == BLOCK_OP_WRITE_FAST || op == BLOCK_OP_FLUSH) {
+			s = block_write_request(bio, part, op, lba, count);
+			if (s != 0 || op == BLOCK_OP_FLUSH) {
 				bytes = 0;
-			} else if (op == BLOCK_OP_FLUSH) {
-				s = bio->flush_blocks(bio);
-				bytes = 0;
-			} else if (op == BLOCK_OP_WRITE_FAST) {
-				flush_dcache((uint64_t)(uintptr_t)block_buffer,
-				    (uint64_t)(uintptr_t)block_buffer + bytes);
-				s = bio->write_blocks(bio, bio->media->media_id, lba, bytes, block_buffer);
-				if (!EFI_ERROR(s)) {
-					block_writes++;
-					block_write_bytes += bytes;
-				}
-			} else {
-				/*
-				 * The kernel filled the buffer and cleaned its lines of it; drop whatever this
-				 * core holds, write, and read back -- the answer says the blocks hold what the
-				 * kernel gave, or the write is no good. The read back overwrites the buffer,
-				 * which the kernel does not need: it has the data.
-				 */
-				uint32_t want;
-
-				flush_dcache((uint64_t)(uintptr_t)block_buffer,
-				    (uint64_t)(uintptr_t)block_buffer + bytes);
-				want = ufs_crc32(block_buffer, bytes);
-				s = bio->write_blocks(bio, bio->media->media_id, lba, bytes, block_buffer);
-				if (!EFI_ERROR(s)) {
-					bio->flush_blocks(bio);
-					s = bio->read_blocks(bio, bio->media->media_id, lba, bytes, block_buffer);
-					flush_dcache((uint64_t)(uintptr_t)block_buffer,
-					    (uint64_t)(uintptr_t)block_buffer + bytes);
-					if (!EFI_ERROR(s) && ufs_crc32(block_buffer, bytes) != want) {
-						print("ufs: %d blocks from %d of darwin read back DIFFERENT\n",
-						    count, lba);
-						s = 0x800000000000000AULL;      /* EFI_VOLUME_CORRUPTED */
-					}
-				}
-				if (!EFI_ERROR(s)) {
-					block_writes++;
-					block_write_bytes += bytes;
-				}
 			}
-		} else if (op == BLOCK_OP_READ) {
+		}
+#endif
+		else if (op == BLOCK_OP_READ) {
 			s = bio->read_blocks(bio, bio->media->media_id, lba, bytes, block_buffer);
 			/* what the controller wrote is in memory; drop whatever this core held of the buffer */
 			flush_dcache((uint64_t)(uintptr_t)block_buffer, (uint64_t)(uintptr_t)block_buffer + bytes);
@@ -2234,9 +2432,12 @@ block_poll(void)
 			bytes = 0;              /* an operation this loader does not know: nothing is touched */
 		}
 	}
+#if LOADER_RAM_ONLY
+answered:
+#endif
 	block_shared.answer.status = (int64_t)s;
 	block_shared.answer.ticks += READ_SYSREG(CNTVCT_EL0) - started;
-	if (EFI_ERROR(s)) {
+	if (s != 0) {
 		block_shared.answer.failed++;
 	} else {
 		block_shared.answer.served++;
@@ -2616,6 +2817,9 @@ static int
 parse_payload(struct payload_info *pi, int verbose)
 {
 	struct payload_header *ph = (struct payload_header *)PAYLOAD_BASE;
+#if LOADER_STRICT_RAM_PAYLOAD
+	unsigned payload_entries = 0;
+#endif
 
 	memset(pi, 0, sizeof(*pi));
 	pi->cmdline = "";
@@ -2634,6 +2838,11 @@ parse_payload(struct payload_info *pi, int verbose)
 		if (e->name[0] == 0) {
 			break;
 		}
+#if LOADER_STRICT_RAM_PAYLOAD
+		unsigned name_end = 0;
+		while (name_end < sizeof(e->name) && e->name[name_end]) name_end++;
+		if (name_end == sizeof(e->name)) return 0;
+#endif
 		if (verbose) {
 			print("payload entry '%s' size %x\n", e->name, (uint64_t)e->size);
 		}
@@ -2645,6 +2854,22 @@ parse_payload(struct payload_info *pi, int verbose)
 			print("payload entry is larger than the payload (size %x): not used\n", (uint64_t)e->size);
 			return 0;
 		}
+#if LOADER_STRICT_RAM_PAYLOAD
+		static const char *const names[] = { "kernel", "ramdisk", "loader.efi", "usb", "cmdline", "kernel.ver" };
+		unsigned kind;
+		for (kind = 0; kind < sizeof(names) / sizeof(names[0]); kind++) {
+			if (str_eq(e->name, names[kind])) break;
+		}
+		if (kind == sizeof(names) / sizeof(names[0]) || (payload_entries & (1u << kind))) {
+			print("RAM-ONLY: unknown or duplicate payload entry refused\n");
+			return 0;
+		}
+		payload_entries |= 1u << kind;
+		if (kind >= 3) {
+			if (e->size == 0 || text[e->size - 1] != 0) return 0;
+			for (unsigned i = 0; i + 1 < e->size; i++) if (text[i] == 0) return 0;
+		}
+#endif
 		if (str_eq(e->name, "ramdisk")) {
 			pi->ramdisk = p + sizeof(*e);             /* becomes /dev/md0, the root device */
 			pi->ramdisk_size = e->size;
@@ -2841,6 +3066,11 @@ choose_window(const struct payload_info *pi)
  * written to the log partition. Returns 0 if the kernel could not be started.
  */
 static int starts_with(const char *s, const char *prefix);
+#if LOADER_WIFI_READ_ONLY
+static int wifi_run_attempted;
+#elif LOADER_UFS_READ_ONLY || LOADER_RAM_ROOT_CONTROL
+static int storage_run_attempted;
+#endif
 
 static int
 run_kernel(int have_checkpoint, uint64_t checkpoint)
@@ -2854,6 +3084,36 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		print("no kernel in payload\n");
 		return 0;
 	}
+#if LOADER_RAM_ONLY
+	if (!ramonly_cmdline_safe(pi.cmdline)) {
+		print("RAM-ONLY: kernel request REFUSED: arguments do not match this loader's policy\n");
+		return 0;
+	}
+#endif
+#if LOADER_WIFI_READ_ONLY
+	if (PLAT != &platform_fajita || have_checkpoint || pi.checkpoint || pi.forced_base || pi.resident || pi.resident_rd ||
+	    pi.usb_mode || !pi.ramdisk || !pi.ramdisk_size || !wifi_readonly_version(pi.kernel_version)) {
+		print("WIFI-READ-ONLY: only fajita with a RAM root, versioned kernel and no execution overrides is allowed\n");
+		return 0;
+	}
+	if (wifi_run_attempted) {
+		print("WIFI-READ-ONLY: session already used; physical cold reset required\n");
+		return 0;
+	}
+	wifi_run_attempted = 1;
+#elif LOADER_UFS_READ_ONLY || LOADER_RAM_ROOT_CONTROL
+	if (PLAT != &platform_fajita || have_checkpoint || pi.checkpoint || pi.forced_base ||
+	    pi.resident || pi.resident_rd || !ramonly_storage_resident_size(resident_rd_size) ||
+	    pi.usb_mode || !pi.ramdisk || !pi.ramdisk_size || !ramonly_storage_version(pi.kernel_version)) {
+		print("RAM-ONLY: fajita, a matching versioned RAM payload and no execution overrides are required\n");
+		return 0;
+	}
+	if (storage_run_attempted) {
+		print("RAM-ONLY: session already used; physical cold reset required\n");
+		return 0;
+	}
+	storage_run_attempted = 1;
+#endif
 	if (!have_checkpoint) {
 		checkpoint = pi.checkpoint;
 	}
@@ -3025,6 +3285,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * loader asked for (the loader stays resident across runs) */
 	block_write_requested = 0;
 	block_write_part = -1;
+	block_write_first = BLOCK_WRITE_FIRST;
+	block_write_blocks = 0;
+	block_write_media_id = 0;
+	block_write_failed = 0;
 	/*
 	 * the same for the other storage requests (they are only ever OR-ed in below): without this a run
 	 * that did not ask for ufs=2 is still offered a stale page and given its ufs_shared_pa
@@ -3047,23 +3311,40 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			ufs_requested = c[4] - '0';
 		}
 		block_probe_requested |= starts_with(c, "ufs_probe=1") && (c == pi.cmdline || c[-1] == ' ');
-		block_write_requested |= starts_with(c, "ufs_write=1") && (c == pi.cmdline || c[-1] == ' ') &&
-		    (c[11] == 0 || c[11] == ' ');
 		hc_requested |= starts_with(c, "ufs_native=") && (c == pi.cmdline || c[-1] == ' ') && c[11] >= '1' &&
 		    c[11] <= '9';
 	}
+#if LOADER_RAM_ONLY
+	/* The diagnostic profiles never advertise a writable mailbox. Native UFS
+	 * profiles can offer controller handoff after accepting their command line. */
+	block_write_requested = block_probe_requested = 0;
+	hc_requested = LOADER_UFS_READ_ONLY;
+#if LOADER_WIFI_READ_ONLY || LOADER_UFS_READ_ONLY
+	ufs_requested = 2;
+#else
+	ufs_requested = 0;
+#endif
+#else
+	block_write_requested = block_write_args(pi.cmdline, &block_write_first);
+#endif
 	if (battery_requested) {
 		charger_start();
 	}
 	if (ufs_requested >= 2) {
 		hc_init();              /* (ufs_native=: UEFI's transfer list kept, before anything reads) */
 	}
-	if (ufs_requested >= 1) {
+	if (ufs_requested >= 1 && !LOADER_UFS_READ_ONLY) {
 		ufs_survey();
 	}
 	if (ufs_requested >= 2) {
 		block_start();
 	}
+#if LOADER_UFS_READ_ONLY
+	if (!block_enabled || block_shared.native.hc_pa != HC_PA) {
+		print("UFS-READ-ONLY: no safe darwin mailbox and controller offer; kernel not started\n");
+		return 0;
+	}
+#endif
 	if (checkpoint == CHECKPOINT_SELFTEST) {
 		kernel_mpidr = this_mpidr;
 	}
@@ -3220,6 +3501,10 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		ba->commandLine[n++] = *rest;
 	}
 	if (*rest != 0) {
+#if LOADER_RAM_ONLY
+		print("RAM-ONLY: kernel request REFUSED: command line would truncate safety arguments\n");
+		return 0;
+#endif
 		print("WARNING: the kernel command line is TRUNCATED: %d characters of the payload's cmdline did not fit in the "
 		    "%d the kernel has; the last argument is cut\n", (uint64_t)str_len(rest), (uint64_t)(BOOT_LINE_LENGTH - 1));
 	}
@@ -3559,7 +3844,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		    (uint64_t)block_shared.kernel_native.switched_in, (uint64_t)block_shared.kernel_native.switched_out);
 	}
 	if (block_write_requested) {
-		print("ufs: %d writes into darwin, %d bytes, read back the same; %d refused\n", block_writes,
+		print("ufs: %d writes into darwin, %d bytes accepted; %d refused\n", block_writes,
 		    block_write_bytes, block_writes_refused);
 	}
 	/* ... and its other cores should all be off again: the next kernel cannot start one that is not */
@@ -3580,6 +3865,29 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 			recording_data = (const char *)recording[0];
 			recording_len = recording[1];
 			print("the kernel left a screen recording: %d bytes at %x\n", recording_len, recording[0]);
+		}
+	}
+	display_trace_data = NULL;
+	display_trace_len = 0;
+	if (kernel_live != NULL && (uint64_t)(uintptr_t)kernel_live >= kern_lo &&
+	    (uint64_t)(uintptr_t)kernel_live <= kern_hi - sizeof(*kernel_live) &&
+	    kernel_live->magic3 == HKDT_LIVE_MAGIC && kernel_live->display_trace != 0 &&
+	    checkpoint != CHECKPOINT_SELFTEST) {
+		uint64_t descriptor_pa = kernel_live->display_trace + slide;
+		if (descriptor_pa >= kern_lo && descriptor_pa <= kern_hi - 3 * sizeof(uint64_t)) {
+			const uint64_t *descriptor = (const uint64_t *)(uintptr_t)descriptor_pa;
+			uint64_t pa = descriptor[0], bytes = descriptor[1];
+			/* Do not stage arbitrary physical/MMIO memory, even with a corrupt descriptor. */
+			if (hkdt_range_valid(pa, bytes, win_base, win_size)) {
+				flush_dcache(pa, pa + bytes);
+				const struct hkdt_header *h = (const struct hkdt_header *)(uintptr_t)pa;
+				if (hkdt_header_valid(h, bytes)) {
+					display_trace_data = (const char *)(uintptr_t)pa;
+					display_trace_len = bytes;
+					print("display trace: %d bytes at %x, committed %d, reserved %d, dropped %d, flags %x\n",
+					    bytes, pa, h->committed_records, h->reserved_records, h->dropped_records, (uint64_t)h->flags);
+				}
+			}
 		}
 	}
 	sound_data = NULL;
@@ -3834,6 +4142,7 @@ fb_command(char *cmd)
 	{
 		if (busy && (starts_with(cmd, "oem ramdisk") || starts_with(cmd, "download:") || starts_with(cmd, "oem run") ||
 		    starts_with(cmd, "oem selftest") || starts_with(cmd, "oem hang") || starts_with(cmd, "oem recording") ||
+		    starts_with(cmd, "oem displaytrace") ||
 		    starts_with(cmd, "oem sound") || starts_with(cmd, "oem clearscreen") || starts_with(cmd, "oem memmap"))) {
 			fb_reply("FAIL", "a kernel is running (oem stop ends it)");
 		} else if (starts_with(cmd, "oem stop")) {
@@ -3848,6 +4157,33 @@ fb_command(char *cmd)
 				fb_reply("OKAY", "xnuloader");
 			} else if (str_eq(var, "version")) {
 				fb_reply("OKAY", "0.5");
+			} else if (str_eq(var, "ram-only")) {
+				fb_reply("OKAY", LOADER_RAM_ONLY ? "1" : "0");
+			} else if (str_eq(var, "ram-only-profile")) {
+				fb_reply("OKAY", LOADER_RAM_ROOT_CONTROL ? "ram-root-display-control-v1" :
+				    LOADER_UFS_READ_ONLY == 8 ? "native-ufs-root-display-soak300-v1" :
+				    LOADER_UFS_READ_ONLY == 7 ? "native-ufs-hfsx-scratch-rw-v1" :
+				    LOADER_UFS_READ_ONLY == 6 ? "native-ufs-bounded-restore-v1" :
+				    LOADER_UFS_READ_ONLY == 5 ? "native-ufs-bounded-write-v1" :
+				    LOADER_UFS_READ_ONLY == 4 ? "native-ufs-root-display-read-only-v1" :
+				    LOADER_UFS_READ_ONLY == 3 ? "native-ufs-root-read-only-v1" :
+				    LOADER_UFS_READ_ONLY == 2 ? "native-ufs-block-read-only-v1" :
+				    LOADER_UFS_READ_ONLY ? "native-ufs-read-only-v1" :
+				    LOADER_WIFI_READ_ONLY ? "wifi-read-only-v1" : LOADER_RAM_ONLY ? "display-only-v1" : "none");
+#if LOADER_WIFI_READ_ONLY
+			} else if (str_eq(var, "wifi-session-used")) {
+				fb_reply("OKAY", wifi_run_attempted ? "1" : "0");
+#elif LOADER_UFS_READ_ONLY
+			} else if (str_eq(var, "ufs-session-used")) {
+				fb_reply("OKAY", storage_run_attempted ? "1" : "0");
+#elif LOADER_RAM_ROOT_CONTROL
+			} else if (str_eq(var, "ram-root-session-used")) {
+				fb_reply("OKAY", storage_run_attempted ? "1" : "0");
+			} else if (str_eq(var, "ram-root-ready")) {
+				fb_reply("OKAY", ramonly_storage_resident_size(resident_rd_size) ? "1" : "0");
+#endif
+			} else if (str_eq(var, "display-trace")) {
+				fb_reply("OKAY", "1");
 			} else if (str_eq(var, "max-download-size")) {
 				fb_reply("OKAY", download_to_ramdisk ? "0xffffffff" : "0x03f00000");
 			} else if (str_eq(var, "result")) {
@@ -3896,6 +4232,12 @@ fb_command(char *cmd)
 				}
 				dest = (uint8_t *)(win_base + RESIDENT_RD_OFFSET);
 				resident_rd_size = 0;
+#if LOADER_RAM_ROOT_CONTROL
+				if (!ramonly_storage_resident_size(total)) {
+					fb_reply("FAIL", "unexpected resident root image length");
+					return;
+				}
+#endif
 			}
 			if (total == 0 || total > limit) {
 				fb_reply("FAIL", "bad size");
@@ -3971,6 +4313,14 @@ fb_command(char *cmd)
 			}
 			staged_data = recording_data;
 			staged_len = recording_len;
+			fb_reply("OKAY", "");
+		} else if (starts_with(cmd, "oem displaytrace")) {
+			if (display_trace_data == NULL) {
+				fb_reply("FAIL", "no valid frozen display trace");
+				return;
+			}
+			staged_data = display_trace_data;
+			staged_len = display_trace_len;
 			fb_reply("OKAY", "");
 		} else if (starts_with(cmd, "oem sound")) {
 			/* stage what the kernel recorded of the sound (boot-arg rec_sound) */
@@ -4328,6 +4678,9 @@ print_banner(void)
 	print("\n");
 	print("   hello hakios-kernel!\n");
 	print("   kernel.ver=%s\n", version ? version : "unknown");
+#if LOADER_RAM_ONLY
+	print("   RAM-ONLY: USB logs only; partition write/flush compiled out; native UFS disabled\n");
+#endif
 	print("\n");
 }
 

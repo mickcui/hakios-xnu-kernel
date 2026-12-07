@@ -14,6 +14,7 @@
 #include <kern/locks.h>
 #include <kern/startup.h>
 #include <libkern/libkern.h>
+#include <pexpert/pexpert.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 
@@ -53,6 +54,53 @@ LCK_MTX_DECLARE(hakios_aop_mailbox_lock, &hakios_platform_lock_group);
 LCK_MTX_DECLARE(hakios_smem_alloc_lock, &hakios_platform_lock_group);
 LCK_MTX_DECLARE(hakios_rsc_lock, &hakios_platform_lock_group);
 LCK_MTX_DECLARE(hakios_smmu_lock, &hakios_platform_lock_group);
+int (*volatile hakios_pmic_reader)(uint16_t id, uint8_t reg, uint8_t *bytes, uint32_t count);
+
+/*
+ * Shared RPMh DRV2 rail votes (cx.lvl / mx.lvl) across modem (0), ADSP (1), camera (2).
+ * Adopted from kiwiiiii-eth/hakios-xnu-kernel (fajita).
+ */
+#define HAKIOS_RPMH_CLIENTS     3
+#define RPMH_SHARED_SLOTS       4
+static struct {
+	uint32_t        address;
+	uint32_t        wish[HAKIOS_RPMH_CLIENTS];
+} rpmh_shared[RPMH_SHARED_SLOTS];
+
+uint32_t hakios_rpmh_shared(unsigned client, uint32_t address, uint32_t value);
+uint32_t
+hakios_rpmh_shared(unsigned client, uint32_t address, uint32_t value)
+{
+	unsigned s, free = RPMH_SHARED_SLOTS;
+	uint32_t top = 0;
+	static int shared = -1;
+
+	if (shared < 0) {
+		uint32_t on = 1;
+		(void)PE_parse_boot_argn("rpmh_shared", &on, sizeof(on));
+		shared = on != 0;
+	}
+	if (!shared || client >= HAKIOS_RPMH_CLIENTS || address == 0) {
+		return value;
+	}
+	for (s = 0; s < RPMH_SHARED_SLOTS && rpmh_shared[s].address != address; s++) {
+		if (rpmh_shared[s].address == 0 && free == RPMH_SHARED_SLOTS) {
+			free = s;
+		}
+	}
+	if (s == RPMH_SHARED_SLOTS) {
+		if (free == RPMH_SHARED_SLOTS) {
+			return value;
+		}
+		s = free;
+		rpmh_shared[s].address = address;
+	}
+	rpmh_shared[s].wish[client] = value;
+	for (unsigned c = 0; c < HAKIOS_RPMH_CLIENTS; c++) {
+		top = rpmh_shared[s].wish[c] > top ? rpmh_shared[s].wish[c] : top;
+	}
+	return top;
+}
 
 static char hakios_drivers_string[] = HAKIOS_DRIVERS_LIST;
 

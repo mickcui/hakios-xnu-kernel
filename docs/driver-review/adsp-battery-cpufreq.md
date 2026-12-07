@@ -1,5 +1,15 @@
 # Driver review: audio DSP loader, battery, CPU frequency
 
+## 2026-11-15 addendum: native health admission
+
+The new hardware-free `drivers/core/hakios.health.c` keeps coherent, source-tagged software snapshots. Per-source epochs revoke eligibility even when a publisher cannot acquire the short copy lock; readers refuse contention, incomplete data, wrong device-required source/coverage, invalid time, expired collection age, low SOC and heat/OT flags. Fajita Camera checks before capture/prepare/arm/wait; cleanup does not depend on health becoming ready again. Only the native BQ and TSENS producers feed this path, not DSP/loader caches. It adds no PMIC/storage writes and does not relax existing activation arguments.
+
+Actual-C tests reproduced and fixed two thermal input-handling limits: loss of all valid channels retained the old maximum; a whole-word `0xffffffff` was decoded as valid -0.1C. Invalid/partial/sentinel readings now revoke publication; legitimate negative readings remain supported. SDM845 uses its DT-backed13+8 profile selected by a default-off configuration symbol, with existing thermal=1 gating and MIDR/address-override rejection. Other builds retain the reference path; no loader whitelist was changed.
+
+Final evidence is `work/hakios-health-gate-20261115/verification-final-r2` and `target-preparation/executed-r2`: health67 assertions/40000 concurrent reads under ASan/UBSan and TSan, BQ16 lifecycle cases, thermal54 compile/run commands, Camera1470 cases and existing battguard23 checks. Real XNU six-object recompilation/full link passed the project judge/freshness checks; raw make2 is retained for existing symbol-set failures. No phone or QEMU run of this revision. Hardware conversion freshness, early hangs and actual exit/physical recovery remain unproved. The prior independent source review preceded the sentinel regression; it was not proof that the later boundary test could find nothing.
+
+This does **not** resolve F5 for every legacy reader of battery temperature, certify charging control, or grant Camera/SMMU ownership. Snapshot readiness is a point-in-time additional precondition, not a hardware lease. Detailed current contract and remaining blockers are maintained in [the Camera integration record](../fajita-camera-bringup.md); the older audit below remains historical evidence.
+
 ## Scope and method
 
 Files read in full (paths under `xnu/files/`):

@@ -22,6 +22,11 @@
 #define HAKIOS_TOUCH_UP        3       /* it has lifted (x, y: where it was last) */
 #define HAKIOS_BUTTON_DOWN     4       /* a hardware button; `finger` says which (HAKIOS_BUTTON_*), x and y are 0 */
 #define HAKIOS_BUTTON_UP       5
+#define HAKIOS_SLIDER_STATE    6       /* driver-only absolute position in finger; x and y are 0 */
+
+#define HAKIOS_SLIDER_SILENT   0
+#define HAKIOS_SLIDER_VIBRATE  1
+#define HAKIOS_SLIDER_RING     2
 
 #define HAKIOS_BUTTON_LOCK     1       /* the side button */
 #define HAKIOS_BUTTON_VOLUME_UP 2

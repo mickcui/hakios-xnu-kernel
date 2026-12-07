@@ -540,6 +540,19 @@ void hakios_metal_cb_set_threadgroup_length(hakios_metal_cb *cb, unsigned length
 void hakios_metal_cb_fail(hakios_metal_cb *cb, const char *why);
 /* CALLBACK(CB, CONTEXT) runs once, after completion or error, on the queue's thread; may be NULL */
 void hakios_metal_cb_commit(hakios_metal_cb *cb, void (*callback)(hakios_metal_cb *cb, void *context), void *context);
+/* Opt-in submission barrier. Keeps deferred recording, but does not return until this
+ * buffer's CPU commit operation has returned (kernel submission fence established,
+ * or terminal submission failure). Does NOT wait for GPU completion or global idle.
+ * SCHEDULED runs on the caller after that barrier, including on failure: inspect
+ * status/error for failure; it is NOT a promise of a fence in that case. COMPLETED
+ * runs only after SCHEDULED returns, on the GPU waiter or synchronously on this
+ * caller if already finished. Both may be NULL. Call exactly once, instead of commit.
+ * Keep CB and CONTEXT alive through SCHEDULED; COMPLETED may free CB. Queue/device
+ * must outlive the call and all completion callbacks. No concurrent recording/free.
+ * Waiting for this buffer from its own COMPLETED callback is a no-op. */
+void hakios_metal_cb_commit_scheduled(hakios_metal_cb *cb,
+    void (*scheduled)(hakios_metal_cb *cb, void *context),
+    void (*completed)(hakios_metal_cb *cb, void *context), void *context);
 void hakios_metal_cb_wait(hakios_metal_cb *cb);
 enum hakios_metal_status hakios_metal_cb_status(hakios_metal_cb *cb);
 /* why it ended in HAKIOS_METAL_ERROR, or "" */

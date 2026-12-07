@@ -737,6 +737,9 @@ faulty(struct amplifier *a, uint16_t *status)
 bool
 hakios_speaker_prepare(const uint8_t *acf, uint64_t size)
 {
+	if (hakios_audio_is_sdm845()) {
+		return false;
+	}
 	if (tlmm == 0) {
 		tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
 	}
@@ -1234,6 +1237,10 @@ hakios_speaker_init(void)
 	thread_t thread;
 
 	if (!PE_parse_boot_argn("speaker_probe", &probe_level, sizeof(probe_level)) || probe_level == 0) {
+		return;
+	}
+	if (hakios_audio_is_sdm845()) {
+		printf("speaker: AW88261 probe refused on SDM845 (fajita uses TFA9894)\n");
 		return;
 	}
 	if (kernel_thread_start(probe_thread, NULL, &thread) == KERN_SUCCESS) {

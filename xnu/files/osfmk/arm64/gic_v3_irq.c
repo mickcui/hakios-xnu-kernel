@@ -45,10 +45,13 @@
 #define GICD_CTLR_ENABLE_G1NS   (1u << 1)
 #define GICD_CTLR_ARE_NS        (1u << 4)
 #define GICD_CTLR_RWP           (1u << 31)
+#define GICD_CTLR_DS            (1u << 6)
 #define GICD_IGROUPR(n)         (0x0080 + 4 * (n))
 #define GICD_ISENABLER(n)       (0x0100 + 4 * (n))
 #define GICD_ICENABLER(n)       (0x0180 + 4 * (n))
+#define GICD_ISPENDR(n)         (0x0200 + 4 * (n))
 #define GICD_ICPENDR(n)         (0x0280 + 4 * (n))
+#define GICD_ISACTIVER(n)       (0x0300 + 4 * (n))
 #define GICD_ICACTIVER(n)       (0x0380 + 4 * (n))
 #define GICD_IPRIORITYR(n)      (0x0400 + (n))
 #define GICD_ICFGR(n)           (0x0c00 + 4 * (n))
@@ -122,6 +125,9 @@ kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void 
 void gic_v3_spi_mask(uint32_t intid);
 void gic_v3_spi_unmask(uint32_t intid);
 void gic_v3_spi_detach(uint32_t intid);
+kern_return_t gic_v3_spi_attach_bounded(uint32_t intid, bool edge,
+    void (*handler)(void *context, uint32_t intid), void *context, uint32_t timeout_us);
+kern_return_t gic_v3_spi_detach_bounded(uint32_t intid, void *context, uint32_t timeout_us);
 uint64_t gic_v3_spi_count(uint32_t intid);
 void gic_v3_irq_cpu_shutdown(void);
 void gic_v3_irq_signal(uint32_t phys_id);
@@ -289,6 +295,186 @@ gic_v3_spi_detach(uint32_t intid)
 			}
 		}
 	}
+}
+
+/* Bounded clients keep callback/context storage alive until a cold reboot,
+ * including failed attach/detach attempts. A timeout may retain a masked slot;
+ * it must never allow its context to be freed or the interrupt to be reused.
+ */
+struct gic_spi_budget {
+	uint64_t start, ticks;
+};
+
+static bool
+gic_spi_budget_start(struct gic_spi_budget *budget, uint32_t timeout_us)
+{
+	uint64_t hz = __builtin_arm_rsr64("CNTFRQ_EL0");
+	if (timeout_us == 0 || timeout_us > 100000 || hz == 0 || hz > UINT32_MAX) {
+		return false;
+	}
+	budget->ticks = (hz * timeout_us + 999999) / 1000000;
+	budget->start = __builtin_arm_rsr64("CNTVCT_EL0");
+	return true;
+}
+
+static bool
+gic_spi_budget_expired(const struct gic_spi_budget *budget)
+{
+	return __builtin_arm_rsr64("CNTVCT_EL0") - budget->start >= budget->ticks;
+}
+
+static bool
+gic_spi_lock_bounded(const struct gic_spi_budget *budget)
+{
+	while (!simple_lock_try(&gic_spi_lock, LCK_GRP_NULL)) {
+		if (gic_spi_budget_expired(budget)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool
+gic_spi_settle_bounded(const struct gic_spi_budget *budget)
+{
+	while (gic_read32(gicd_base + GICD_CTLR) & GICD_CTLR_RWP) {
+		if (gic_spi_budget_expired(budget)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+kern_return_t
+gic_v3_spi_attach_bounded(uint32_t intid, bool edge,
+    void (*handler)(void *context, uint32_t intid), void *context, uint32_t timeout_us)
+{
+	struct gic_spi_budget budget;
+	struct gic_spi *slot = NULL;
+	uint32_t bit, config, shift;
+	uint64_t mpidr, route;
+	bool single_state;
+	if (gicd_base == 0 || intid < GIC_INTID_SPI_MIN || intid >= GIC_INTID_SPURIOUS_MIN ||
+	    handler == NULL || !gic_spi_budget_start(&budget, timeout_us)) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	if (!gic_spi_lock_bounded(&budget)) {
+		return KERN_OPERATION_TIMED_OUT;
+	}
+	for (unsigned i = 0; i < GIC_SPI_MOST; ++i) {
+		if (gic_spi[i].intid == intid) {
+			simple_unlock(&gic_spi_lock);
+			return KERN_NAME_EXISTS;
+		}
+		if (slot == NULL && gic_spi[i].intid == 0 && gic_spi[i].busy == 0) {
+			slot = &gic_spi[i];
+		}
+	}
+	if (slot == NULL) {
+		simple_unlock(&gic_spi_lock);
+		return KERN_RESOURCE_SHORTAGE;
+	}
+	/* Publish before touching the distributor: on a hardware timeout the slot
+	 * stays reserved, with valid static callback storage, until bounded detach.
+	 */
+	slot->handler = handler;
+	slot->context = context;
+	slot->count = 0;
+	os_atomic_store(&slot->intid, intid, release);
+	bit = 1u << (intid % 32);
+	gic_write32(gicd_base + GICD_ICENABLER(intid / 32), bit);
+	if (!gic_spi_settle_bounded(&budget) ||
+	    (gic_read32(gicd_base + GICD_ISENABLER(intid / 32)) & bit)) {
+		simple_unlock(&gic_spi_lock);
+		return KERN_ABORTED;
+	}
+	if ((gic_read32(gicd_base + GICD_ISPENDR(intid / 32)) |
+	    gic_read32(gicd_base + GICD_ISACTIVER(intid / 32))) & bit) {
+		simple_unlock(&gic_spi_lock);
+		return KERN_ABORTED;
+	}
+	/* With security enabled, Non-secure IGROUPR/IGRPMODR are RAZ/WI.
+	 * Do not change DS or infer ownership from those unreadable group bits.
+	 * Configuration, routing and enable readback must still succeed.
+	 */
+	single_state = (gic_read32(gicd_base + GICD_CTLR) & GICD_CTLR_DS) != 0;
+	if (single_state) {
+		gic_write32(gicd_base + GICD_IGROUPR(intid / 32), gic_read32(gicd_base + GICD_IGROUPR(intid / 32)) | bit);
+		gic_write32(gicd_base + GICD_IGRPMODR(intid / 32), gic_read32(gicd_base + GICD_IGRPMODR(intid / 32)) & ~bit);
+	}
+	*(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(intid)) = GIC_PRIORITY_DEFAULT;
+	shift = intid % 16 * 2;
+	config = gic_read32(gicd_base + GICD_ICFGR(intid / 16)) & ~(3u << shift);
+	gic_write32(gicd_base + GICD_ICFGR(intid / 16), config | (edge ? 2u : 0u) << shift);
+	mpidr = __builtin_arm_rsr64("MPIDR_EL1");
+	route = (mpidr & 0xff00000000ull) | (mpidr & 0xffffff);
+	*(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) = route;
+	if (!gic_spi_settle_bounded(&budget) ||
+	    ((gic_read32(gicd_base + GICD_ICFGR(intid / 16)) >> shift) & 3) != (edge ? 2u : 0u) ||
+	    *(volatile uint64_t *)(gicd_base + GICD_IROUTER(intid)) != route ||
+	    *(volatile uint8_t *)(gicd_base + GICD_IPRIORITYR(intid)) != GIC_PRIORITY_DEFAULT ||
+	    (single_state && (!(gic_read32(gicd_base + GICD_IGROUPR(intid / 32)) & bit) ||
+	    (gic_read32(gicd_base + GICD_IGRPMODR(intid / 32)) & bit)))) {
+		simple_unlock(&gic_spi_lock);
+		return KERN_ABORTED;
+	}
+	gic_write32(gicd_base + GICD_ISENABLER(intid / 32), bit);
+	if (!(gic_read32(gicd_base + GICD_ISENABLER(intid / 32)) & bit)) {
+		simple_unlock(&gic_spi_lock);
+		return KERN_ABORTED;
+	}
+	simple_unlock(&gic_spi_lock);
+	return KERN_SUCCESS;
+}
+
+kern_return_t
+gic_v3_spi_detach_bounded(uint32_t intid, void *context, uint32_t timeout_us)
+{
+	struct gic_spi_budget budget;
+	struct gic_spi *slot = NULL;
+	uint32_t bit;
+	if (gicd_base == 0 || intid < GIC_INTID_SPI_MIN || intid >= GIC_INTID_SPURIOUS_MIN ||
+	    !gic_spi_budget_start(&budget, timeout_us)) {
+		return KERN_INVALID_ARGUMENT;
+	}
+	if (!gic_spi_lock_bounded(&budget)) {
+		return KERN_OPERATION_TIMED_OUT;
+	}
+	for (unsigned i = 0; i < GIC_SPI_MOST; ++i) {
+		if (gic_spi[i].intid == intid && gic_spi[i].context == context) {
+			slot = &gic_spi[i];
+			break;
+		}
+	}
+	if (slot == NULL) {
+		simple_unlock(&gic_spi_lock);
+		return KERN_INVALID_ARGUMENT;
+	}
+	bit = 1u << (intid % 32);
+	gic_write32(gicd_base + GICD_ICENABLER(intid / 32), bit);
+	if (!gic_spi_settle_bounded(&budget) ||
+	    (gic_read32(gicd_base + GICD_ISENABLER(intid / 32)) & bit)) {
+		simple_unlock(&gic_spi_lock);
+		return KERN_ABORTED;
+	}
+	/* IAR may have acknowledged this SPI before the dispatcher's busy++.
+	 * Keep the handler visible until hardware active AND software busy drain.
+	 * A masked pending edge is undelivered evidence, never silently discarded.
+	 */
+	while ((gic_read32(gicd_base + GICD_ISACTIVER(intid / 32)) & bit) ||
+	    os_atomic_load(&slot->busy, acquire) != 0) {
+		if (gic_spi_budget_expired(&budget)) {
+			simple_unlock(&gic_spi_lock);
+			return KERN_OPERATION_TIMED_OUT;
+		}
+	}
+	if (gic_read32(gicd_base + GICD_ISPENDR(intid / 32)) & bit) {
+		simple_unlock(&gic_spi_lock);
+		return KERN_ABORTED;
+	}
+	os_atomic_store(&slot->intid, 0, release);
+	simple_unlock(&gic_spi_lock);
+	return KERN_SUCCESS;
 }
 
 /* How many have arrived since it was attached. */

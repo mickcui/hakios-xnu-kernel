@@ -373,8 +373,120 @@ static const char* dimName(uint8_t dim) {
     return dim == kTexDim1D ? "1D" : dim == kTexDim2D ? "2D" : dim == kTexDim3D ? "3D" : dim == kTexDimCube ? "cube" : "undeclared";
 }
 
+// --native: what this chip runs of programs compiled here for it, one step of hazard at a time, each its own command
+// buffer, and an end at the first that does not finish (a kernel without GPU recovery, the A630's, waits for nothing
+// after one). 1. fill_id.ll compiled here, one group of 64; 2. the same over 16 groups; 3. tri_flat compiled and linked
+// here, one triangle into a 64x64 RGBA8Unorm target in sysmem; 4. a Clear (the 2D engine, and on the A630 its
+// RB_DBG_ECO_CNTL switch) before the same draw. Returns the failures.
+static int nativeProbe(Gpu& gpu, CommandQueue& queue) {
+    std::printf("probe: --native: only programs compiled here for the %s\n", a6xx::activeChip().name);
+    if (!hasCompiler()) {
+        report(false, "--native: no compiler in this build (MESA=1)");
+        return failures;
+    }
+    std::string why;
+    auto compiled = compileAir(kernels::fill_id_bc, kernels::fill_id_bc_size, &why);
+    report(compiled != nullptr, "compile fill_id.ll here: " + (compiled ? std::to_string(compiled->kernel.numWords) + " words, instrlen " +
+                                                                              std::to_string(compiled->kernel.instrlen) + ", constlen " +
+                                                                              std::to_string(compiled->kernel.constlen) + ", maxReg " +
+                                                                              std::to_string(compiled->kernel.maxReg)
+                                                                        : why));
+    if (compiled == nullptr) return failures;
+    const uint32_t words = 1024, c = 0x00004321;
+    const uint32_t canary = canaryFor(words, c);
+    auto out = newBuffer(gpu, 4 * words, &why);
+    auto cbuf = newBuffer(gpu, 64, &why);
+    if (out == nullptr || cbuf == nullptr) {
+        report(false, "--native: buffers: " + why);
+        return failures;
+    }
+    static_cast<uint32_t*>(cbuf->contents())[0] = c;
+    for (const uint32_t groups : {1u, 16u}) {
+        auto* w = static_cast<uint32_t*>(out->contents());
+        for (uint32_t i = 0; i < words; i++) w[i] = canary;
+        const uint32_t g[3] = {groups, 1, 1}, local[3] = {64, 1, 1};
+        auto cb = queue.commandBuffer();
+        const bool encoded = cb->dispatch(compiled->kernel, g, local, {Binding{out.get(), 0}, Binding{cbuf.get(), 0}}, nullptr);
+        cb->commit();
+        cb->waitUntilCompleted();
+        const Readback r = readBack(*out, 64 * groups, c, canary);
+        const bool done = cb->status() == CommandBuffer::kCompleted;
+        report(encoded && done && r.right == 64 * groups && r.beyondCanary == words - 64 * groups,
+               "dispatch of fill_id compiled here, " + std::to_string(groups) + " group(s) of 64: " + describe(r, 64 * groups, words - 64 * groups) +
+                   status(*cb, gpu));
+        if (!done) {
+            std::printf("probe: --native: the GPU did not finish; nothing more is run (no recovery on this kernel path)\n");
+            return failures;
+        }
+    }
+    // 3. and 4. tri_flat compiled and linked here: the lower-left half of a 64x64 target the colour (j > i), the
+    // upper-right canary, the diagonal either (the fill rule); then a Clear to red before the same draw in sysmem
+    std::shared_ptr<CompiledStage> vs = compileStage(kernels::tri_flat_vs_bc, kernels::tri_flat_vs_bc_size, &why);
+    std::shared_ptr<CompiledStage> fs = vs ? compileStage(kernels::tri_flat_fs_bc, kernels::tri_flat_fs_bc_size, &why) : nullptr;
+    std::unique_ptr<CompiledProgram> program = fs ? linkProgram(vs, fs, PixelFormat::kRGBA8Unorm, &why) : nullptr;
+    report(program != nullptr, "compile and link tri_flat here: " + (program ? std::string("vs instrlen ") + std::to_string(vs->stage.k.instrlen) +
+                                                                                     ", fs instrlen " + std::to_string(fs->stage.k.instrlen)
+                                                                               : why));
+    if (program == nullptr) return failures;
+    TextureDesc d;
+    d.format = PixelFormat::kRGBA8Unorm;
+    d.width = d.height = 64;
+    d.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+    auto t = Texture::make(gpu, d, &why);
+    if (t == nullptr) {
+        report(false, "--native: a 64x64 target: " + why);
+        return failures;
+    }
+    const uint32_t flatColour = 0xff804020u, red = 0xff0000ffu;
+    const uint32_t tcanary = texCanary([&](uint32_t v) { return v == flatColour || v == red; });
+    for (int clear = 0; clear < 2; clear++) {
+        fillBo(*t, tcanary);
+        RenderPass pass;
+        pass.color0 = t.get();
+        if (clear) {
+            pass.load = LoadAction::kClear;
+            pass.clearColor[0] = 1.0;
+            pass.clearColor[3] = 1.0;
+        }
+        Draw draw;
+        draw.vertexCount = 3;
+        draw.viewport = Viewport{0, 0, 64, 64, 0, 1};
+        render::Options sysmem;
+        sysmem.gmem = false;
+        auto cb = queue.commandBuffer();
+        const bool encoded = cb->draw(program->program, pass, draw, Bindings{}, Bindings{}, sysmem);
+        cb->commit();
+        cb->waitUntilCompleted();
+        const bool done = cb->status() == CommandBuffer::kCompleted;
+        const uint32_t outside = clear ? red : tcanary;
+        uint32_t in = 0, inRight = 0, out = 0, outRight = 0, edge = 0, other = 0;
+        const std::vector<uint8_t> bo = textureBo(*t);
+        for (uint32_t j = 0; j < 64; j++) {
+            for (uint32_t i = 0; i < 64; i++) {
+                uint32_t px;
+                memcpy(&px, bo.data() + j * t->bytesPerRow() + uint64_t(i) * 4, 4);
+                if (j > i) in++, inRight += px == flatColour;
+                else if (j < i) out++, outRight += px == outside;
+                else edge++;
+                other += px != flatColour && px != outside;
+            }
+        }
+        report(encoded && done && inRight == in && outRight == out && other == 0,
+               std::string(clear ? "a Clear to red, then " : "") + "a draw of tri_flat compiled here: " + std::to_string(inRight) + " of " +
+                   std::to_string(in) + " interior pixels the colour, " + std::to_string(outRight) + " of " + std::to_string(out) + " exterior " +
+                   (clear ? "red" : "canary") + ", " + std::to_string(other) + " pixels neither (" + std::to_string(edge) + " on the diagonal)" +
+                   status(*cb, gpu));
+        if (!done) {
+            std::printf("probe: --native: the GPU did not finish; nothing more is run (no recovery on this kernel path)\n");
+            return failures;
+        }
+    }
+    std::printf("probe: --native: %d failed\n", failures);
+    return failures;
+}
+
 int main(int argc, char** argv) {
-    bool recover = false, bisect = false, binTrace = false;
+    bool recover = false, bisect = false, binTrace = false, native = false;
     compute::Options chosen;   // what the dispatches of stage 5 are encoded with
     std::vector<std::pair<std::string, std::string>> metallibs;   // --metallib FILE FUNCTION: a kernel of the phone's own image
     for (int i = 1; i < argc; i++) {
@@ -384,6 +496,9 @@ int main(int argc, char** argv) {
         // --notail: no end-of-dispatch events and waits of our own; the kernel's own CACHE_FLUSH_TS fence closes the
         // submission (28 October: with them every dispatch hung, without them end_only completed in 48 us)
         if (strcmp(argv[i], "--notail") == 0) chosen.tail = false;
+        // --native: only what is compiled here, for the chip the kernel names (nativeProbe), and nothing of the host's
+        // fixtures, whose machine code is the A635's (an A630 hung on the first of them, logs/205045-run.log)
+        native = native || strcmp(argv[i], "--native") == 0;
         if (strcmp(argv[i], "--metallib") == 0 && i + 2 < argc) {
             metallibs.emplace_back(argv[i + 1], argv[i + 2]);
             i += 2;
@@ -400,6 +515,42 @@ int main(int argc, char** argv) {
     gpu.param(kParamGpuId, &id);
     gpu.param(kParamChipId, &chip);
     gpu.param(kParamMaxFreq, &freq);
+    {
+        // the tables for the chip the kernel names, as hakios_metal_open chooses them, before anything is encoded or
+        // compiled; the kernel's GMEM must be the table's (a chip without tables, or a GMEM that disagrees, ends here)
+        const uint32_t cid = uint32_t(chip);
+        const a6xx::Chip* c = cid == 0 ? &a6xx::kChipA635 : a6xx::chipFor(cid);
+        uint64_t gsize = 0, gbase = 0;
+        const bool saysSize = gpu.param(kParamGmemSize, &gsize) == 0, saysBase = gpu.param(kParamGmemBase, &gbase) == 0;
+        if (c == nullptr) {
+            std::printf("probe: chip id 0x%x: no tables for it (a6xx.hpp: the A635 and the A630)\n", cid);
+            return 101;
+        }
+        if ((saysSize && gsize != c->gmemBytes) || (saysBase && gbase != c->gmemBase)) {
+            std::printf("probe: the kernel's GMEM is 0x%llx bytes at 0x%llx, the %s's table says 0x%x at 0x%x\n", (unsigned long long)gsize,
+                        (unsigned long long)gbase, c->name, c->gmemBytes, c->gmemBase);
+            return 102;
+        }
+        a6xx::setActiveChip(*c);
+#ifdef HAKIOS_PROBE_FIXTURE_CHIP
+        // a probe built against fixtures compiled for another chip (tools/a630-fixtures.sh: the A630's) runs on that chip
+        // alone: their machine code on any other is what hung the A630 on the A635's (logs/205045-run.log)
+        if (a6xx::chipFor(HAKIOS_PROBE_FIXTURE_CHIP) != c) {
+            std::printf("probe: this probe's fixtures are compiled for chip id 0x%x, the GPU is the %s: refused\n", unsigned(HAKIOS_PROBE_FIXTURE_CHIP), c->name);
+            return 103;
+        }
+        std::printf("probe: the fixtures of this probe are compiled for chip id 0x%x\n", unsigned(HAKIOS_PROBE_FIXTURE_CHIP));
+#else
+        // and the stock fixtures are the A635's (tests/fixtures, CHIP_ID of tools/kernels.mk): on another chip only --native
+        if (c != &a6xx::kChipA635 && !native) {
+            std::printf("probe: the fixtures are the A635's and the GPU is the %s: only --native runs (or a probe of tools/a630-fixtures.sh)\n", c->name);
+            return 104;
+        }
+#endif
+        std::printf("probe: the tables of the %s (GMEM 0x%llx bytes at 0x%llx, instruction cache %u, %u fibers an SP, LPAC %s, CP_REG_WRITE %s)\n",
+                    c->name, (unsigned long long)gsize, (unsigned long long)gbase, c->instrCacheSize, c->fibersPerSp, c->hasLpac ? "yes" : "no",
+                    c->hasCpRegWrite ? "yes" : "no");
+    }
     // (the chip id with the speed bin above it; FAULTS is how many times the kernel has reset a hung GPU in this run)
     std::printf("probe: GPU %llu, chip id 0x%llx, %llu MHz, FAULTS %llu%s\n", (unsigned long long)id, (unsigned long long)chip,
                 (unsigned long long)(freq / 1000000), (unsigned long long)gpu.faults(),
@@ -426,6 +577,7 @@ int main(int argc, char** argv) {
         report(false, "a queue: " + why);
         return 1;
     }
+    if (native) return nativeProbe(gpu, *queue);
 
     // 1. a copy of a megabyte, checked byte for byte and around its edges
     const uint64_t mb = 1 << 20;
@@ -737,7 +889,7 @@ int main(int argc, char** argv) {
                     }
                     report(cb->status() == CommandBuffer::kCompleted && right == words && shortTwin < words / 16,
                            std::string("dispatch of ") + ch.name + " (" + std::to_string(ch.k->instrlen) + " units, " +
-                               std::to_string(std::min(ch.k->instrlen, a6xx::kInstrCacheSize)) + " preloaded), 16 groups of 64: " +
+                               std::to_string(std::min(ch.k->instrlen, a6xx::activeChip().instrCacheSize)) + " preloaded), 16 groups of 64: " +
                                std::to_string(right) + " of " + std::to_string(words) + " words the " + std::to_string(ch.steps) +
                                "-step chain, " + std::to_string(shortTwin) + " the one a step short" + where + status(*cb, gpu));
                 }
@@ -2853,7 +3005,10 @@ int main(int argc, char** argv) {
             Sampler cubic, linear;
             if (flat == nullptr || step == nullptr || !flat->replace(0, 0, 4, 4, one, 16, &bwhy) || !step->replace(0, 0, 4, 4, halves, 16, &bwhy) ||
                 !makeSampler(cubicDesc, &cubic, &bwhy) || !makeSampler(linearDesc, &linear, &bwhy)) {
-                report(false, "bicubic: textures and samplers: " + bwhy);
+                // (the A630 has no cubic filter: its refusal of the sampler is the right answer there, not a failure)
+                const bool noCubic = !a6xx::activeChip().hasTexFilterCubic && bwhy.find("no cubic filter") != std::string::npos;
+                report(noCubic, noCubic ? "bicubic: refused on the " + std::string(a6xx::activeChip().name) + ", which has no cubic filter, as it should"
+                                        : "bicubic: textures and samplers: " + bwhy);
             } else {
                 const Program texProg{kernels::tri_color_vs_air, kernels::tri_tex_fs_air, Linkage{}, "tri_tex"};
                 auto drawWith = [&](const Texture& tex, const Sampler& smp, bool* ok) {
@@ -4687,6 +4842,19 @@ int main(int argc, char** argv) {
                     } else {
                         float* f = static_cast<float*>(gbuf->contents());
                         f[0] = 0xcc / 255.0f, f[1] = 0x66 / 255.0f, f[2] = 0x33 / 255.0f, f[3] = 0x80 / 255.0f;
+                        // the tiles a full-screen pass of this target takes: 24 in the A635's 512 KiB of GMEM, as these checks
+                        // were measured; the A630's 1 MiB takes fewer, by the same plan (render::gmemPlan, its colour cache at
+                        // the end of the chip's GMEM)
+                        uint32_t fullTiles = 24;
+                        {
+                            RenderPass whole;
+                            whole.color0 = gt.get();
+                            render::GmemPlan plan;
+                            std::string pwhy;
+                            if (render::gmemPlan(whole, &plan, &pwhy)) fullTiles = plan.tiles();
+                            std::printf("probe: (GMEM: a full-screen pass of the 1125x2436 target is %u tiles on the %s)\n", fullTiles,
+                                        a6xx::activeChip().name);
+                        }
                         Bindings gfsb;
                         gfsb.buffers = {Binding{gbuf.get(), 0}};
                         Program over{kernels::tri_flat_vs_air, kernels::tri_cflat_fs_air, Linkage{}, "tri_cflat"};
@@ -4803,7 +4971,7 @@ int main(int argc, char** argv) {
                                    "GMEM binned by the hardware: " + std::to_string(poff) + " pixels differ from sysmem; the VSC wrote " +
                                        std::to_string(sizes[0]) + " and " + std::to_string(sizes[1]) + " bytes of draw stream for pipes 0 and 1");
                         }
-                        report(have && st == 0 && gtl == 24 && off == 0 && twinOff > 100000,
+                        report(have && st == 0 && gtl == fullTiles && off == 0 && twinOff > 100000,
                                "GMEM: 5 blended triangles over a 1125x2436 BGRA8 pattern in " + std::to_string(gtl) + " tiles: " + std::to_string(off) +
                                    " pixels differ from sysmem; twin without the loads: " + std::to_string(twinOff) + " differ (must be many)");
                         // framebuffer fetch across the tiles: tri_fb (the target's (g, b, r, 1) at each pixel) three times
@@ -4844,11 +5012,11 @@ int main(int argc, char** argv) {
                                                            cgm = runFb(true, &cg, {vps[3], Viewport{500, 1000, 625, 300, 0, 1}});
                                 const bool chave = !csys.empty() && !cgm.empty();
                                 const uint64_t coff = chave ? pixelsDiffer(csys, cgm) : ~0ull, cchanged = chave ? pixelsDiffer(start, cgm) : 0;
-                                report(chave && cs == 0 && cg > 0 && cg < 24 && coff == 0 && cchanged > 300000,
+                                report(chave && cs == 0 && cg > 0 && cg < fullTiles && coff == 0 && cchanged > 300000,
                                        "GMEM: framebuffer fetch over part of the screen in " + std::to_string(cg) + " tiles: " + std::to_string(coff) +
                                            " pixels differ from sysmem; " + std::to_string(cchanged) + " changed");
                             }
-                            report(fhave && fs == 0 && fg == 24 && foff == 0 && changed > 1400000 && changed <= 1500000,
+                            report(fhave && fs == 0 && fg == fullTiles && foff == 0 && changed > 1400000 && changed <= 1500000,
                                    "GMEM: framebuffer fetch 4 times over a 1125x2436 BGRA8 pattern in " + std::to_string(fg) + " tiles: " + std::to_string(foff) +
                                        " pixels differ from sysmem; " + std::to_string(changed) + " changed from the pattern");
                         }

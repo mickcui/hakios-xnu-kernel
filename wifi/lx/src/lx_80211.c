@@ -104,7 +104,10 @@ struct lx_radio {
 	uint16_t answer_status, aid;
 	unsigned answer_length;
 	uint8_t answer_elements[ELEMENTS_MOST];	/* of the association response */
-	uint8_t rsn[24];			/* our RSN element, as the association request has it */
+	uint8_t rsn[24];			/* our RSN (22 B) or WPA1 (24 B) element, as the association request has it */
+	bool wpa1;				/* true: negotiated WPA1 (00-50-f2-01); false: WPA2/RSN */
+	unsigned pairwise_cipher;		/* negotiated pairwise cipher: 4 = CCMP, 2 = TKIP */
+	unsigned group_cipher;			/* negotiated group cipher: 4 = CCMP, 2 = TKIP */
 	struct lx_wpa wpa;
 	volatile int handshake;			/* the last thing lx_wpa_message() said */
 	const char *handshake_why;
@@ -123,6 +126,12 @@ struct lx_radio {
 	struct ieee80211_key_conf *pairwise_key, *group_key;
 	volatile bool joined;			/* keys set: frames pass */
 	volatile bool joining;
+	volatile bool assoc_ready;		/* driver STA_ASSOC + bss_changed + WMM conf_tx finished */
+	uint8_t pending_eapol[256];		/* first EAPOL frame buffered if AP sent M1 before assoc_ready */
+	unsigned pending_eapol_len;
+	struct sk_buff *volatile m4_tx_skb;	/* WPA1 M4 skb awaiting TX completion before installing PTK */
+	volatile bool m4_tx_done;
+	uint32_t m4_tx_flags;
 	int reached;				/* how far the access point has come as the driver's station (IEEE80211_STA_...) */
 	int8_t signal;				/* dBm, of the last beacon of the network joined */
 	int last_error;
@@ -482,9 +491,31 @@ linuxkpi_ieee80211_handle_wake_tx_queue(struct ieee80211_hw *hw, struct ieee8021
 {
 }
 
+static void
+note_tx_done(struct ieee80211_hw *hw, struct sk_buff *skb)
+{
+	struct lx_radio *radio;
+
+	if (hw == NULL || skb == NULL) {
+		return;
+	}
+	radio = radio_of(hw);
+	if (radio->m4_tx_skb == skb) {
+		lx_os_lock();
+		if (radio->m4_tx_skb == skb) {
+			radio->m4_tx_skb = NULL;
+			radio->m4_tx_flags = IEEE80211_SKB_CB(skb)->flags;
+			radio->m4_tx_done = true;
+			lx_os_wakeup(&radio->m4_tx_done);
+		}
+		lx_os_unlock();
+	}
+}
+
 void
 linuxkpi_ieee80211_tx_status(struct ieee80211_hw *hw, struct sk_buff *skb)
 {
+	note_tx_done(hw, skb);
 	dev_kfree_skb_any(skb);
 }
 
@@ -492,6 +523,7 @@ void
 linuxkpi_ieee80211_tx_status_ext(struct ieee80211_hw *hw, struct ieee80211_tx_status *status)
 {
 	if (status->skb != NULL) {
+		note_tx_done(hw, status->skb);
 		dev_kfree_skb_any(status->skb);
 	}
 }
@@ -499,6 +531,7 @@ linuxkpi_ieee80211_tx_status_ext(struct ieee80211_hw *hw, struct ieee80211_tx_st
 void
 linuxkpi_ieee80211_free_txskb(struct ieee80211_hw *hw, struct sk_buff *skb, int status)
 {
+	note_tx_done(hw, skb);
 	dev_kfree_skb_any(skb);
 }
 
@@ -547,6 +580,7 @@ vendor_element(const uint8_t *elements, unsigned length, const uint8_t *begins)
 }
 
 static const uint8_t wmm[4] = { 0x00, 0x50, 0xf2, 0x02 };	/* Microsoft's, which is how WMM is announced */
+static const uint8_t wpa1_oui[4] = { 0x00, 0x50, 0xf2, 0x01 };	/* Microsoft's WPA1 vendor IE */
 
 /* ---- what the radio hears -------------------------------------------------------------------------- */
 
@@ -734,7 +768,7 @@ management(struct lx_radio *radio, uint8_t *frame, unsigned kind)
 
 /* An Ethernet frame, through the driver's data path: the firmware makes 802.11 of it, and ciphers it once there is a key. */
 static bool
-ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length)
+ethernet_send_tracked(struct lx_radio *radio, const uint8_t *frame, unsigned length, bool track_m4)
 {
 	struct sk_buff *skb;
 	uint8_t *bytes;
@@ -746,9 +780,22 @@ ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 	memcpy(bytes, frame, length);
 	IEEE80211_SKB_CB(skb)->flags |= IEEE80211_TX_CTL_HW_80211_ENCAP;
 	IEEE80211_SKB_CB(skb)->control.hw_key = radio->pairwise_key;
+	if (track_m4) {
+		lx_os_lock();
+		radio->m4_tx_skb = skb;
+		radio->m4_tx_done = false;
+		radio->m4_tx_flags = 0;
+		lx_os_unlock();
+	}
 	radio->sent++;
 	frame_send(radio, skb);
 	return (true);
+}
+
+static bool
+ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length)
+{
+	return (ethernet_send_tracked(radio, frame, length, false));
 }
 
 /*
@@ -798,18 +845,25 @@ handshake_message(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 	if (radio->sta == NULL || memcmp(frame + 6, radio->target.address, ETH_ALEN) != 0) {
 		return;
 	}
+	if (!radio->assoc_ready) {
+		lx_os_lock();
+		if (!radio->assoc_ready && length <= sizeof(radio->pending_eapol)) {
+			memcpy(radio->pending_eapol, frame, length);
+			radio->pending_eapol_len = length;
+			lx_os_unlock();
+			printf("lx: eapol: buffered early frame (%u B) until driver assoc setup finishes\n", length - 14);
+			return;
+		}
+		lx_os_unlock();
+	}
 	said = lx_wpa_message(&radio->wpa, frame + 14, length - 14, reply + 14, &reply_length, &why);
 	if (reply_length != 0) {
 		memcpy(reply, radio->target.address, ETH_ALEN);
 		memcpy(reply + 6, radio->vif->addr, ETH_ALEN);
 		reply[12] = 0x88;
 		reply[13] = 0x8e;
-		ethernet_send(radio, reply, 14 + reply_length);
+		ethernet_send_tracked(radio, reply, 14 + reply_length, said == LX_WPA_PAIRWISE);
 	}
-	printf("lx: the handshake: a message of %u bytes from the access point: %s%s\n", length - 14, said == LX_WPA_ANSWER ?
-	    "its first; answered with ours (message 2)" : said == LX_WPA_KEYS ? "its second, SIGNED WITH THE KEY WE HAVE TOO, and "
-	    "with the group's key; answered (message 4)" : said == LX_WPA_GROUP ? "a new key for the group; answered" :
-	    said == LX_WPA_BAD ? "NOT GOOD: " : "not one to answer", why);
 	if (said == LX_WPA_GROUP && radio->joined) {
 		queue_work(radio->work, &radio->group_work);
 	}
@@ -1305,12 +1359,24 @@ request_elements(struct lx_radio *radio, uint8_t *out, unsigned group_cipher)
 		*at++ = (uint8_t)channel_of(channel->center_freq);
 		*at++ = 1;
 	}
-	radio->rsn[0] = 48;
-	radio->rsn[1] = 20;
-	memcpy(radio->rsn + 2, "\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x02\x00\x00", 20);
-	radio->rsn[7] = (uint8_t)group_cipher;
-	memcpy(at, radio->rsn, 22);
-	at += 22;
+	if (radio->wpa1) {
+		/* WPA1 Vendor IE (24 B): dd 16 00-50-f2-01 01-00 [group] 01-00 [pairwise] 01-00 00-50-f2-02 */
+		radio->rsn[0] = 221;
+		radio->rsn[1] = 22;
+		memcpy(radio->rsn + 2,
+		    "\x00\x50\xf2\x01\x01\x00\x00\x50\xf2\x02\x01\x00\x00\x50\xf2\x02\x01\x00\x00\x50\xf2\x02", 22);
+		radio->rsn[11] = (uint8_t)group_cipher;
+		radio->rsn[17] = (uint8_t)radio->pairwise_cipher;
+		memcpy(at, radio->rsn, 24);
+		at += 24;
+	} else {
+		radio->rsn[0] = 48;
+		radio->rsn[1] = 20;
+		memcpy(radio->rsn + 2, "\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x04\x01\x00\x00\x0f\xac\x02\x00\x00", 20);
+		radio->rsn[7] = (uint8_t)group_cipher;
+		memcpy(at, radio->rsn, 22);
+		at += 22;
+	}
 	if (element(target->elements, target->elements_length, 45) != NULL && band->ht_cap.ht_supported) {
 		uint16_t cap = (uint16_t)(band->ht_cap.cap & (radio->width > 20 ? 0xffff : ~(IEEE80211_HT_CAP_SUP_WIDTH_20_40 |
 		    IEEE80211_HT_CAP_SGI_40)));
@@ -1348,68 +1414,118 @@ request_elements(struct lx_radio *radio, uint8_t *out, unsigned group_cipher)
  * *group_cipher is then what it ciphers frames to everybody with; else what stands in the way.
  */
 static const char *
-protection(const struct lx_target *target, unsigned *group_cipher)
+protection(const struct lx_target *target, bool *use_wpa1, unsigned *pairwise_cipher, unsigned *group_cipher)
 {
 	const uint8_t *rsn = element(target->elements, target->elements_length, 48), *at, *end;
-	bool ccmp = false, passphrase = false;
+	bool ccmp = false, tkip = false, passphrase = false;
 	unsigned count;
 
-	if (rsn == NULL) {
-		return (target->capability & 0x10 ? "it is protected by something older than WPA2" : "it is not protected at all: an "
-		       "open network is not joined by this");
+	*use_wpa1 = false;
+	*pairwise_cipher = 4;
+	if (rsn != NULL) {
+		at = rsn + 2;
+		end = at + rsn[1];
+		if (end - at < 8 || at[2] != 0x00 || at[3] != 0x0f || at[4] != 0xac) {
+			return ("its RSN element is not one this reads");
+		}
+		*group_cipher = at[5];
+		count = at[6] | at[7] << 8;
+		at += 8;
+		for (; count != 0 && end - at >= 4; count--, at += 4) {
+			ccmp |= at[0] == 0x00 && at[1] == 0x0f && at[2] == 0xac && at[3] == 4;
+		}
+		if (end - at < 2) {
+			return ("its RSN element names no kind of key management");
+		}
+		count = at[0] | at[1] << 8;
+		at += 2;
+		for (; count != 0 && end - at >= 4; count--, at += 4) {
+			passphrase |= at[0] == 0x00 && at[1] == 0x0f && at[2] == 0xac && at[3] == 2;
+		}
+		if (*group_cipher != 4 && *group_cipher != 2) {
+			return ("it ciphers frames to everybody with something other than CCMP or TKIP, which is not done here");
+		}
+		if (!ccmp) {
+			return ("it does not offer CCMP");
+		}
+		if (!passphrase) {
+			return ("it does not take a passphrase's key of the WPA2 kind (WPA3 only, or an enterprise network)");
+		}
+		if (end - at >= 2 && (at[0] & 0x40)) {
+			return ("it requires protected management frames, which are not done here");
+		}
+		return (NULL);
 	}
-	at = rsn + 2;
-	end = at + rsn[1];
-	if (end - at < 8 || at[2] != 0x00 || at[3] != 0x0f || at[4] != 0xac) {
-		return ("its RSN element is not one this reads");
+	/* Fallback: pure WPA1 vendor IE (00-50-f2-01) with PSK (00-50-f2-02) and CCMP or TKIP. */
+	const uint8_t *wpa = vendor_element(target->elements, target->elements_length, wpa1_oui);
+	if (wpa == NULL) {
+		return (target->capability & 0x10 ? "it is protected by WEP or an unknown scheme (no RSN or WPA1 element)" :
+		    "it is not protected at all: an open network is not joined by this");
+	}
+	at = wpa + 6;
+	end = wpa + 2 + wpa[1];
+	if (end - at < 8 || at[0] != 1 || at[1] != 0 || at[2] != 0x00 || at[3] != 0x50 || at[4] != 0xf2) {
+		return ("its WPA1 element is not one this reads");
 	}
 	*group_cipher = at[5];
 	count = at[6] | at[7] << 8;
 	at += 8;
 	for (; count != 0 && end - at >= 4; count--, at += 4) {
-		ccmp |= at[0] == 0x00 && at[1] == 0x0f && at[2] == 0xac && at[3] == 4;
+		if (at[0] == 0x00 && at[1] == 0x50 && at[2] == 0xf2) {
+			ccmp |= at[3] == 4;
+			tkip |= at[3] == 2;
+		}
 	}
 	if (end - at < 2) {
-		return ("its RSN element names no kind of key management");
+		return ("its WPA1 element names no kind of key management");
 	}
 	count = at[0] | at[1] << 8;
 	at += 2;
 	for (; count != 0 && end - at >= 4; count--, at += 4) {
-		passphrase |= at[0] == 0x00 && at[1] == 0x0f && at[2] == 0xac && at[3] == 2;
+		passphrase |= at[0] == 0x00 && at[1] == 0x50 && at[2] == 0xf2 && at[3] == 2;
 	}
-	if (*group_cipher != 4) {
-		return ("it ciphers frames to everybody with something other than CCMP (TKIP, for old stations), which is not done here");
+	if (*group_cipher != 4 && *group_cipher != 2) {
+		return ("its WPA1 group cipher is neither CCMP nor TKIP");
 	}
-	if (!ccmp) {
-		return ("it does not offer CCMP");
+	if (!ccmp && !tkip) {
+		return ("its WPA1 pairwise cipher is neither CCMP nor TKIP");
 	}
 	if (!passphrase) {
-		return ("it does not take a passphrase's key of the WPA2 kind (WPA3 only, or an enterprise network)");
+		return ("its WPA1 network does not accept a passphrase (enterprise?)");
 	}
-	if (end - at >= 2 && (at[0] & 0x40)) {
-		return ("it requires protected management frames, which are not done here");
-	}
+	*use_wpa1 = true;
+	*pairwise_cipher = ccmp ? 4u : 2u;
 	return (NULL);
 }
 
-/* A key for the driver to give the firmware: CCMP, for frames between us and the access point or for the group's. */
+/* A key for the driver to give the firmware: CCMP (16 B) or TKIP (32 B, with TX/RX MIC swapped to nl80211 order). */
 static struct ieee80211_key_conf *
 key_set(struct lx_radio *radio, const uint8_t *key, unsigned index, bool pairwise, int *error)
 {
-	struct ieee80211_key_conf *conf = kzalloc(sizeof(*conf) + 16, GFP_KERNEL);
+	unsigned cipher = pairwise ? radio->pairwise_cipher : radio->group_cipher;
+	bool is_tkip = cipher == 2u;
+	unsigned keylen = is_tkip ? 32u : 16u;
+	struct ieee80211_key_conf *conf = kzalloc(sizeof(*conf) + keylen, GFP_KERNEL);
 
 	if (conf == NULL) {
 		*error = -ENOMEM;
 		return (NULL);
 	}
-	conf->cipher = WLAN_CIPHER_SUITE_CCMP;
+	conf->cipher = is_tkip ? WLAN_CIPHER_SUITE_TKIP : WLAN_CIPHER_SUITE_CCMP;
 	conf->keyidx = (uint8_t)index;
-	conf->keylen = 16;
+	conf->keylen = (uint8_t)keylen;
 	conf->iv_len = 8;
-	conf->icv_len = 8;
+	conf->icv_len = is_tkip ? 4 : 8;
 	conf->flags = pairwise ? IEEE80211_KEY_FLAG_PAIRWISE : 0;
 	conf->link_id = -1;
-	memcpy(conf->key, key, 16);
+	if (is_tkip) {
+		/* IEEE 802.11i/WPA puts AP->STA MIC at [16..23] and STA->AP MIC at [24..31]; nl80211 expects TX at 16, RX at 24. */
+		memcpy(conf->key, key, 16);
+		memcpy(conf->key + 16, key + 24, 8);
+		memcpy(conf->key + 24, key + 16, 8);
+	} else {
+		memcpy(conf->key, key, 16);
+	}
 	mutex_lock(&radio->wiphy->mtx);
 	*error = radio->ops->set_key(&radio->hw, SET_KEY, radio->vif, pairwise ? radio->sta : NULL, conf);
 	mutex_unlock(&radio->wiphy->mtx);
@@ -1423,7 +1539,7 @@ key_drop(struct lx_radio *radio, struct ieee80211_key_conf **conf, bool pairwise
 		mutex_lock(&radio->wiphy->mtx);
 		radio->ops->set_key(&radio->hw, DISABLE_KEY, radio->vif, pairwise ? radio->sta : NULL, *conf);
 		mutex_unlock(&radio->wiphy->mtx);
-		explicit_bzero((*conf)->key, 16);
+		explicit_bzero((*conf)->key, (*conf)->keylen);
 		kfree(*conf);
 		*conf = NULL;
 	}
@@ -1608,7 +1724,8 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	const uint8_t *e;
 	const char *obstacle;
 	unsigned long long began;
-	unsigned group_cipher = 0, length;
+	bool use_wpa1 = false;
+	unsigned pairwise_cipher = 4, group_cipher = 0, length;
 	int ret, error = 0, answer = ANSWER_NONE;
 
 	if (name_length == 0 || name_length > sizeof(radio->want)) {
@@ -1673,20 +1790,27 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 		/* (a beacon can be heard on the channel next to its own: where it says it is counts) */
 		channel = linuxkpi_ieee80211_get_channel(hw->wiphy, linuxkpi_ieee80211_channel_to_frequency(e[2], channel->band));
 	}
-	obstacle = protection(target, &group_cipher);
+	obstacle = protection(target, &use_wpa1, &pairwise_cipher, &group_cipher);
 	lx_tell("lx: the network that is wanted: an access point on channel %u (%u MHz) at %d dBm, capabilities %#x, beacons every "
 	    "%u units; HT %s, VHT %s, WMM %s; %s%s\n", channel != NULL ? channel_of(channel->center_freq) : 0, channel != NULL ?
 	    channel->center_freq : 0, target->signal, target->capability, target->interval, element(target->elements,
 	    target->elements_length, 45) ? "yes" : "no", element(target->elements, target->elements_length, 191) ? "yes" : "no",
-	    vendor_element(target->elements, target->elements_length, wmm) ? "yes" : "no", obstacle == NULL ? "WPA2 with a "
-	    "passphrase and CCMP: it can be joined" : "IT CANNOT BE JOINED: ", obstacle == NULL ? "" : obstacle);
+	    vendor_element(target->elements, target->elements_length, wmm) ? "yes" : "no", obstacle == NULL ? (use_wpa1 ? "WPA1 with a "
+	    "passphrase: it can be joined" : "WPA2 with a passphrase and CCMP: it can be joined") : "IT CANNOT BE JOINED: ",
+	    obstacle == NULL ? "" : obstacle);
 	if (obstacle != NULL || channel == NULL || (channel->flags & IEEE80211_CHAN_DISABLED)) {
 		return (ENOTSUP);
 	}
 
 	/* the key of the name and the passphrase, and what the handshake needs besides */
 	began = lx_os_nanoseconds();
+	radio->wpa1 = use_wpa1;
+	radio->pairwise_cipher = pairwise_cipher;
+	radio->group_cipher = group_cipher;
 	bzero(&radio->wpa, sizeof(radio->wpa));
+	radio->wpa.wpa1 = use_wpa1 ? 1u : 0u;
+	radio->wpa.pairwise_cipher = pairwise_cipher;
+	radio->wpa.group_cipher = group_cipher;
 	if (what->passphrase_length != 0) {
 		lx_wpa_pmk(what->passphrase, what->passphrase_length, name, name_length, radio->wpa.pmk);
 	} else {
@@ -1696,8 +1820,13 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	memcpy(radio->wpa.peer, target->address, ETH_ALEN);
 	get_random_bytes(radio->wpa.own_nonce, sizeof(radio->wpa.own_nonce));
 	radio->wpa.rsn = radio->rsn;
-	radio->wpa.rsn_length = 22;
+	radio->wpa.rsn_length = use_wpa1 ? 24 : 22;
 	radio->handshake = LX_WPA_NOTHING;
+	radio->assoc_ready = false;
+	radio->pending_eapol_len = 0;
+	radio->m4_tx_skb = NULL;
+	radio->m4_tx_done = false;
+	radio->m4_tx_flags = 0;
 	printf("lx: the key of the name (%u bytes) and the passphrase (%u bytes; 0: the key itself was given) is there: %llu ms\n",
 	    name_length, what->passphrase_length, (lx_os_nanoseconds() - began) / 1000000ull);
 
@@ -1826,6 +1955,23 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	    radio->sta->deflink.supp_rates[channel->band], radio->sta->deflink.ht_cap.ht_supported ? "yes" : "no",
 	    radio->sta->deflink.vht_cap.vht_supported ? "yes" : "no", radio->sta->deflink.rx_nss);
 
+	/* Now that driver STA_ASSOC + bss_changed + WMM conf_tx are complete, replay any early M1. */
+	{
+		uint8_t buffered[256];
+		unsigned blen = 0;
+		lx_os_lock();
+		radio->assoc_ready = true;
+		if (radio->pending_eapol_len != 0) {
+			blen = radio->pending_eapol_len;
+			memcpy(buffered, radio->pending_eapol, blen);
+			radio->pending_eapol_len = 0;
+		}
+		lx_os_unlock();
+		if (blen != 0) {
+			handshake_message(radio, buffered, blen);
+		}
+	}
+
 	/* the handshake: the access point begins it; its messages come in as frames and are answered where they come in */
 	began = lx_os_nanoseconds();
 	lx_os_lock();
@@ -1835,20 +1981,44 @@ station_join(struct lx_radio *radio, const struct hakios_sta_join *what)
 	 */
 	while (radio->handshake != LX_WPA_KEYS && radio->answer != ANSWER_GONE &&
 	    lx_os_nanoseconds() - began < 8000000000ull) {
-		lx_os_sleep(&radio->handshake, 20 * 1000000ull);
+		if (radio->handshake == LX_WPA_PAIRWISE && radio->pairwise_key == NULL) {
+			unsigned long long m4_wait = lx_os_nanoseconds();
+			while (!radio->m4_tx_done && radio->answer != ANSWER_GONE &&
+			    lx_os_nanoseconds() - m4_wait < 15000000ull) {
+				lx_os_sleep(&radio->m4_tx_done, 2 * 1000000ull);
+			}
+			bool m4_done = radio->m4_tx_done;
+			uint32_t m4_flags = radio->m4_tx_flags;
+			unsigned long long waited_ms = (lx_os_nanoseconds() - m4_wait) / 1000000ull;
+			radio->m4_tx_skb = NULL;
+			lx_os_unlock();
+			radio->pairwise_key = key_set(radio, radio->wpa.pairwise, 0, true, &ret);
+			printf("lx: WPA1 pairwise key installed after M4 (tx_done=%u flags=%#x wait=%llu ms ret=%d), waiting for group key\n",
+			    m4_done ? 1u : 0u, m4_flags, waited_ms, ret);
+			lx_os_lock();
+			if (ret != 0) {
+				break;
+			}
+			continue;
+		}
+		lx_os_sleep(&radio->handshake, 10 * 1000000ull);
 	}
 	lx_os_unlock();
 	if (radio->handshake != LX_WPA_KEYS) {
 		lx_tell("lx: THE HANDSHAKE DID NOT COME THROUGH in %llu ms: %s%s (%u of its messages came)\n", (lx_os_nanoseconds() - began) /
 		    1000000ull, radio->answer == ANSWER_GONE ? "the access point has shown us the door (a wrong passphrase gives this)" :
 		    radio->handshake == LX_WPA_BAD ? "a message was not good: " : radio->handshake == LX_WPA_ANSWER ? "our message 2 was "
-		    "not answered (a wrong passphrase gives this)" : "the access point did not begin it", radio->handshake == LX_WPA_BAD ?
+		    "not answered (a wrong passphrase gives this)" : radio->handshake == LX_WPA_PAIRWISE ? "WPA1 group key message 1 did not arrive" :
+		    "the access point did not begin it", radio->handshake == LX_WPA_BAD ?
 		    radio->handshake_why : "", radio->eapol);
 		error = EAUTH;
 		goto out;
 	}
-	lx_pause_ms(30);			/* (for message 4 to have left unciphered, before there is a key to cipher with) */
-	radio->pairwise_key = key_set(radio, radio->wpa.pairwise, 0, true, &ret);
+	lx_pause_ms(30);			/* (for message 4 / group M2 to have left before switching keys) */
+	ret = 0;
+	if (radio->pairwise_key == NULL) {
+		radio->pairwise_key = key_set(radio, radio->wpa.pairwise, 0, true, &ret);
+	}
 	if (ret == 0) {
 		radio->group_key = key_set(radio, radio->wpa.group, radio->wpa.group_index, false, &ret);
 	}

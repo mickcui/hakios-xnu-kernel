@@ -1066,6 +1066,27 @@ wallpaper_keep(const uint8_t *pixels, size_t width, size_t height, size_t row)
 static id
 wallpaper_kept_picture(double width_points, double height_points, double scale)
 {
+	/* Check user-custom or built-in PNG/JPG wallpaper first (works natively on non-iPhone-X screen classes). */
+	static const char *const img_paths[] = {
+		"/private/var/mobile/Library/SpringBoard/hakios_wallpaper.png",
+		"/private/var/mobile/Library/SpringBoard/hakios_wallpaper.jpg",
+		"/redwood/share/wallpaper.png",
+	};
+	for (unsigned i = 0; i < sizeof(img_paths) / sizeof(img_paths[0]); i++) {
+		if (access(img_paths[i], R_OK) == 0) {
+			CFStringRef cfpath = CFStringCreateWithCString(NULL, img_paths[i], kCFStringEncodingUTF8);
+			if (cfpath != NULL) {
+				id img = ((id (*)(id, SEL, id))objc_msgSend)((id)objc_getClass("UIImage"),
+				    sel_registerName("imageWithContentsOfFile:"), (id)cfpath);
+				CFRelease(cfpath);
+				if (img != NULL) {
+					say("hakios: SpringBoard: wallpaper_freeze: loaded image %s\n", img_paths[i]);
+					return img;
+				}
+			}
+		}
+	}
+
 	struct wallpaper_kept head;
 	int fd = open(WALLPAPER_KEPT, O_RDONLY);
 	id image = NULL;
@@ -1178,6 +1199,8 @@ wallpaper_put(id window, id image)
 		    sel_registerName("initWithImage:"), image);
 
 		((void (*)(id, SEL, hk_rect))objc_msgSend)(view, sel_registerName("setFrame:"), bounds);
+		((void (*)(id, SEL, long))objc_msgSend)(view, sel_registerName("setContentMode:"), 2L);
+		((void (*)(id, SEL, BOOL))objc_msgSend)(view, sel_registerName("setClipsToBounds:"), YES);
 		((void (*)(id, SEL, BOOL))objc_msgSend)(view, sel_registerName("setOpaque:"), YES);
 		((void (*)(id, SEL, id))objc_msgSend)(window, sel_registerName("addSubview:"), view);
 		objc_setAssociatedObject(window, wallpaper_frozen_key, view, OBJC_ASSOCIATION_RETAIN);
@@ -1223,14 +1246,13 @@ wallpaper_freeze_pass(unsigned attempt)
 	}
 	if (window != NULL && !wallpaper_hide_only) {
 		hk_rect bounds = ((hk_rect (*)(id, SEL))objc_msgSend)(window, sel_registerName("bounds"));
+		id image = wallpaper_kept_picture(bounds.width, bounds.height, scale);
 
+		if (image != NULL) {
+			wallpaper_put(window, image);
+			return;
+		}
 		if (bounds.width != 375 || bounds.height != 812 || scale != 3.0) {
-			id image = wallpaper_kept_picture(bounds.width, bounds.height, scale);
-
-			if (image != NULL) {
-				wallpaper_put(window, image);
-				return;
-			}
 			say("hakios: SpringBoard: wallpaper_freeze: no picture kept for this screen (%gx%g at %g): a boot at the iPhone X's screen first\n",
 			    bounds.width, bounds.height, scale);
 			return;

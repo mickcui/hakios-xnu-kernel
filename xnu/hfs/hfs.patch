@@ -107,3 +107,160 @@
 +#undef CONFIG_PROTECT
 +#define CONFIG_PROTECT 0
  #endif /* defined(_hfs_config_) */
+--- a/bsd/hfs/hfs_journal.c
++++ b/bsd/hfs/hfs_journal.c
+@@ -495,11 +495,13 @@
+ 		       || (jnl->flags & JOURNAL_FLUSHCACHE_ERR) == 0
+ 		       || num_err_prints++ < 25) {
+ 	    
+-			printf("jnl: %s: flushing fs disk buffer returned 0x%x\n", jnl->jdev_name, ret);
++			printf("jnl: %s: flushing fs disk buffer returned 0x%x (pre-header)\n", jnl->jdev_name, ret);
+ 	    
+ 			jnl->flags |= JOURNAL_FLUSHCACHE_ERR;
+ 			jnl->last_flush_err = ret;
+ 		}
++		jnl->flags |= JOURNAL_INVALID;
++		return -1;
+ 	}
+ 
+ 	jnl->jhdr->sequence_num = sequence_num;
+@@ -535,7 +537,18 @@
+ 			jnl->flush_counter++;
+ 		}
+ 
+-		VNOP_IOCTL(jnl->jdev, DKIOCSYNCHRONIZE, (caddr_t)&sync_request, FWRITE, vfs_context_kernel());
++		ret = VNOP_IOCTL(jnl->jdev, DKIOCSYNCHRONIZE, (caddr_t)&sync_request, FWRITE, vfs_context_kernel());
++		if (ret != 0) {
++			if (   ret != jnl->last_flush_err
++			       || (jnl->flags & JOURNAL_FLUSHCACHE_ERR) == 0
++			       || num_err_prints++ < 25) {
++				printf("jnl: %s: flushing fs disk buffer returned 0x%x (post-header)\n", jnl->jdev_name, ret);
++				jnl->flags |= JOURNAL_FLUSHCACHE_ERR;
++				jnl->last_flush_err = ret;
++			}
++			jnl->flags |= JOURNAL_INVALID;
++			return -1;
++		}
+ 	}
+ 
+ 	return 0;
+@@ -2404,6 +2417,9 @@
+ 	while (1) {
+ 		int old_start_empty;
+ 		
++		if (jnl->flags & JOURNAL_INVALID) {
++			return EIO;
++		}
+ 		// make sure there's space in the journal to hold this transaction
+ 		if (free_space(jnl) > desired_size && jnl->old_start[0] == 0) {
+ 			break;
+@@ -2458,7 +2474,9 @@
+ 					*delayed_header_write = TRUE;
+ 				else {
+ 					unlock_oldstart(jnl);
+-					write_journal_header(jnl, 1, sequence_num);
++					if (write_journal_header(jnl, 1, sequence_num) != 0) {
++						return EIO;
++					}
+ 					lock_oldstart(jnl);
+ 				}
+ 				break;
+@@ -2483,8 +2501,8 @@
+ 			
+ 			if (delayed_header_write)
+ 				*delayed_header_write = TRUE;
+-			else
+-				write_journal_header(jnl, 1, sequence_num);
++			else if (write_journal_header(jnl, 1, sequence_num) != 0)
++				return EIO;
+ 			continue;
+ 		}
+ 
+@@ -3886,7 +3904,7 @@
+ 	 */
+ 	KERNEL_DEBUG(0xbbbbc030 | DBG_FUNC_START, jnl, 0, 0, 0, 0);
+ 
+-	check_free_space(jnl, tr->total_bytes, &tr->delayed_header_write, jnl->saved_sequence_num);
++	int free_err = check_free_space(jnl, tr->total_bytes, &tr->delayed_header_write, jnl->saved_sequence_num);
+ 
+ 	KERNEL_DEBUG(0xbbbbc030 | DBG_FUNC_END, jnl, tr->delayed_header_write, 0, 0, 0);
+ 
+@@ -3895,7 +3913,10 @@
+ 		panic("jnl: end_transaction: end is bogus 0x%llx (sz 0x%llx)\n",
+ 			  jnl->jhdr->end, jnl->jhdr->size);
+ 	}
+-	if (tr->delayed_header_write == TRUE) {
++	if (free_err != 0 || (jnl->flags & JOURNAL_INVALID)) {
++		tr->delayed_header_write = FALSE;
++		jnl->write_header_failed = TRUE;
++	} else if (tr->delayed_header_write == TRUE) {
+ 		thread_t	thread = THREAD_NULL;
+ 
+ 		lock_condition(jnl, &jnl->writing_header, "end_transaction");
+@@ -4682,7 +4703,7 @@
+ 	free_old_stuff(jnl);
+ 
+ 	if (jnl->flags & JOURNAL_INVALID) {
+-		return -1;
++		return EIO;
+ 	}
+ 
+ 	KDBG(DBG_JOURNAL_FLUSH | DBG_FUNC_START, jnl);
+@@ -4731,7 +4752,9 @@
+ 		wait_condition(jnl, &jnl->asyncIO, "journal_flush");
+ 	}
+ 
+-	if (ISSET(options, JOURNAL_FLUSH_FULL)) {
++	if (jnl->flags & JOURNAL_INVALID) {
++		error = EIO;
++	} else if (ISSET(options, JOURNAL_FLUSH_FULL)) {
+ 
+ 		dk_synchronize_t sync_request = {
+ 			.options                        = 0,
+@@ -4742,14 +4765,18 @@
+ 			error = VNOP_IOCTL(jnl->jdev, DKIOCSYNCHRONIZE, (caddr_t)&sync_request, FWRITE, vfs_context_kernel());
+ 
+ 		// If external journal partition is enabled, flush filesystem data partition.
+-		if (jnl->jdev != jnl->fsdev)
++		if (error == 0 && jnl->jdev != jnl->fsdev)
+ 			error = VNOP_IOCTL(jnl->fsdev, DKIOCSYNCHRONIZE, (caddr_t)&sync_request, FWRITE, vfs_context_kernel());
+ 
++		if (error != 0) {
++			jnl->flags |= JOURNAL_FLUSHCACHE_ERR | JOURNAL_INVALID;
++			jnl->last_flush_err = error;
++		}
+ 	}
+ 
+ 	KDBG(DBG_JOURNAL_FLUSH | DBG_FUNC_END, jnl);
+ 
+-	return 0;
++	return error;
+ }
+ 
+ int
+--- a/bsd/hfs/hfs_vnops.c
++++ b/bsd/hfs/hfs_vnops.c
+@@ -3229,16 +3229,20 @@
+ 		 * changes get to stable storage.
+ 		 */
+ 		if (!fsync_default) {
++			int flush_err = 0;
++
+ 			if (hfsmp->jnl) {
+ 				if (fsyncmode == HFS_FSYNC_FULL)
+-					hfs_flush(hfsmp, HFS_FLUSH_FULL);
++					flush_err = hfs_flush(hfsmp, HFS_FLUSH_FULL);
+ 				else
+-					hfs_flush(hfsmp, HFS_FLUSH_JOURNAL_BARRIER);
++					flush_err = hfs_flush(hfsmp, HFS_FLUSH_JOURNAL_BARRIER);
+ 			} else {
+ 				retval = hfs_metasync_all(hfsmp);
+ 				/* XXX need to pass context! */
+-				hfs_flush(hfsmp, HFS_FLUSH_CACHE);
++				flush_err = hfs_flush(hfsmp, HFS_FLUSH_CACHE);
+ 			}
++			if (retval == 0 && flush_err != 0)
++				retval = flush_err;
+ 		}
+ 	}
+ 

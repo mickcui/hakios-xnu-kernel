@@ -83,8 +83,9 @@ miniamfi_vnode_check_signature(__unused struct vnode *vp, __unused struct label 
  * says. (Which of the three bits stands for which boot-arg is not known; ExtensionKit takes any
  * of them.)
  */
-#define AMFI_SYSCALL_QUERY_BOOTARG_STATE 0x60
-#define AMFI_BOOTARG_STATE_NOT_ENFORCING 0x86ULL
+#define AMFI_SYSCALL_CDHASH_IN_TRUSTCACHE 0x5f
+#define AMFI_SYSCALL_QUERY_BOOTARG_STATE  0x60
+#define AMFI_BOOTARG_STATE_NOT_ENFORCING  0x86ULL
 
 static int
 miniamfi_policy_syscall(__unused struct proc *p, int call, user_addr_t arg)
@@ -97,6 +98,14 @@ miniamfi_policy_syscall(__unused struct proc *p, int call, user_addr_t arg)
 	uint64_t state = AMFI_BOOTARG_STATE_NOT_ENFORCING;
 	int error;
 
+	if (call == AMFI_SYSCALL_CDHASH_IN_TRUSTCACHE) {
+		/* pixel3-ios 0164: { u8 cdhash[20]; u32 pad; u64 result } -> result = 1 (trusted) */
+		uint64_t trusted = 1;
+		if (arg == USER_ADDR_NULL) {
+			return EINVAL;
+		}
+		return copyout(&trusted, arg + 0x18, sizeof(trusted));
+	}
 	if (call == AMFI_SYSCALL_QUERY_BOOTARG_STATE) {
 		return copyout(&state, arg, sizeof(state));
 	}

@@ -84,6 +84,7 @@ enum {
 static IOLock *         gSurfaceLock;
 static MiniIOSurface *  gSurfaceTable[MINISURF_TABLE_SIZE];     /* index = surface number; [0] unused */
 static uint32_t         gSurfaceNext = 1;
+static uint64_t         gSurfaceObjectNext; /* gSurfaceLock; allocation identity independent of recycled sid */
 static uint32_t         gSurfaceCount;
 static uint64_t         gSurfaceBytes;
 static uint32_t         gSurfaceUnheld;         /* surfaces around client memory that could not be made (said a few times) */
@@ -591,7 +592,22 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		    : alignUp((uint64_t) ((width + ew - 1) / ew) * bpe, MINISURF_ROW_ALIGN);
 	}
 	if (planeCount == 0) {
-		needed = (uint64_t) bpr * ((height + eh - 1) / eh);
+		uint64_t rows = (height + eh - 1) / eh;
+		needed = (uint64_t) bpr * rows;
+		/*
+		 * pixel3-ios 0189: A6xx tile layout pads render-target height to a multiple of 4 rows.
+		 * Reserve room for whole 4-row groups on unwrapped single-plane surfaces (surf_rowpad=0 disables).
+		 */
+		if (wrapped == NULL) {
+			uint32_t rowpad = 1;
+			(void)PE_parse_boot_argn("surf_rowpad", &rowpad, sizeof(rowpad));
+			if (rowpad != 0) {
+				uint64_t padded = (uint64_t) bpr * ((rows + 3ULL) & ~3ULL);
+				if (padded > needed && padded <= MINISURF_MAX_ALLOC) {
+					needed = padded;
+				}
+			}
+		}
 		/* the one implicit plane, for the per-plane getters */
 		s->planes[0].width = width;
 		s->planes[0].height = height;
@@ -707,6 +723,11 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		return NULL;
 	}
 	s->sid = sid;
+	s->diagObjectID = ++gSurfaceObjectNext;
+	s->diagRefGeneration = s->diagWriteGeneration = 0;
+	s->diagRefFence = s->diagWriteFence = s->diagTraceFence = s->diagSubmitFlags = 0;
+	s->diagWatched = false;
+	s->sourceLeaseManaged = 0;
 	s->holders = 1;
 	info->sid = sid;
 	info->traceID = sid;
@@ -725,6 +746,20 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 
 	*error = kIOReturnSuccess;
 	return s;
+}
+
+bool
+MiniIOSurfaceLeaseArm(MiniIOSurface *s)
+{
+	IOLockLock(gSurfaceLock);
+	/* The old CPU lock API has no lifetime exclusion. Only pristine GPU-owned
+	 * sources are admitted; other CPU/mapped-alias producer paths need their own protocol. */
+	bool ok = s->client == NULL && s->shared()->seed == 1;
+	if (ok) {
+		__atomic_store_n(&s->sourceLeaseManaged, 1, __ATOMIC_RELEASE);
+	}
+	IOLockUnlock(gSurfaceLock);
+	return ok;
 }
 
 /* With the lock held. */
@@ -1874,7 +1909,23 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 		struct minisurf_shared * sh = ref->surface->shared();
 
 		if (!(options & kSurfaceLockReadOnly)) {
+			/* Phase 1 only admits GPU-owned, never CPU-write-locked source storage.
+			 * Fail closed instead of pretending the old seed-only API grants exclusion.
+			 * No GPU lock is taken here (GPU->surface lock order must not be inverted). */
+			if (__atomic_load_n(&ref->surface->sourceLeaseManaged, __ATOMIC_ACQUIRE)) {
+				IOLockUnlock(gSurfaceLock);
+				return kIOReturnUnsupported;
+			}
 			sh->seed++;
+			if (MiniDisplayTraceActive()) {
+				struct hkdt_record trace = {};
+				trace.type = HKDT_CPU_SEED;
+				trace.data.gpu.object_id = ref->surface->diagObjectID;
+				trace.data.gpu.sid = sid;
+				trace.data.gpu.seed = sh->seed;
+				trace.data.gpu.aux[0] = options;
+				MiniDisplayTraceAppend(&trace); /* seed notification, NOT proof of a pixel write */
+			}
 		}
 		seed = sh->seed;
 	}

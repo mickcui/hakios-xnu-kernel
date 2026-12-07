@@ -16,6 +16,15 @@
  	int	dfs_cac_ms;
  	struct freq_range {
  		int	start_freq_khz;
+@@ -1661,7 +1663,7 @@
+     uint8_t *data, size_t len)
+ {
+ 	const struct element *elem;
+-	uint8_t pattern[4] = { oui << 16, oui << 8, oui, oui_type };
++	uint8_t pattern[4] = { (uint8_t)(oui >> 16), (uint8_t)(oui >> 8), (uint8_t)oui, (uint8_t)oui_type };
+ 	uint8_t plen = 4;		/* >= 3? oui_type always part of this? */
+ 	IMPROVE("plen currently always incl. oui_type");
+ 
 @@ -1714,18 +1716,8 @@
      struct linuxkpi_ieee80211_regdomain *regd)
  {

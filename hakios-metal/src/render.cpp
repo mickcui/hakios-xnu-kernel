@@ -56,6 +56,25 @@ void regs(pm4::Stream& st, uint32_t r, std::initializer_list<uint32_t> values) {
 // a type-7 packet of one word
 void command1(pm4::Stream& st, uint32_t opcode, uint32_t word) { st.packet(opcode, &word, 1); }
 
+// The 2D engine's run (r2d_run, tu_clear_blit.cc:551-570): on a chip whose RB_DBG_ECO_CNTL has a value of its own for
+// blits (the A630's 0x05100000 against 0x04100000) that value around the CP_BLIT, each change after a WFI ("a
+// non-context register"); the A635's two are the same and nothing is added.
+void blit2d(pm4::Stream& st) {
+    const Chip& c = activeChip();
+    const bool swap = c.magicRbDbgEcoCntlBlit != c.magicRbDbgEcoCntl;
+    if (swap) {
+        st.waitForIdle();
+        uint32_t v = c.magicRbDbgEcoCntlBlit;
+        st.registers(REG_A6XX_RB_DBG_ECO_CNTL, &v, 1);
+    }
+    command1(st, CP_BLIT, cpBlit0(BLIT_OP_SCALE));
+    if (swap) {
+        st.waitForIdle();
+        uint32_t v = c.magicRbDbgEcoCntl;
+        st.registers(REG_A6XX_RB_DBG_ECO_CNTL, &v, 1);
+    }
+}
+
 void event(pm4::Stream& st, vgt_event_type e) {
     uint32_t w = eventWrite0(e, false);
     st.packet(CP_EVENT_WRITE, &w, 1);
@@ -659,14 +678,14 @@ bool stageTextures(const Stage& fs, const Bindings& b, const RenderPass& pass, S
             if (gmem != nullptr) {
                 // In a tile the attachment is its bin in GMEM, which the fetch reads where the draws before it in the
                 // tile left it (tu_emit_input_attachments' patch for GMEM): GMEM's layout, the bin's width a row, the bin
-                // at GMEM's base (0 on this chip: the kernel's GMEM_BASE, as Linux answers for the A650 family) plus the
-                // attachment's place; the TP takes the tile's corner off the coordinates (SP_TP_WINDOW_OFFSET). No
-                // swap: GMEM holds the components in the RB's order, and the store puts the swap back.
+                // at GMEM's base (the kernel's GMEM_BASE: 0 on the A635, as Linux answers for the A650 family; 0x100000
+                // on the A630) plus the attachment's place; the TP takes the tile's corner off the coordinates
+                // (SP_TP_WINDOW_OFFSET). No swap: GMEM holds the components in the RB's order, and the store puts the swap back.
                 d.dword[0] &= ~(A6XX_TEX_CONST_0_TILE_MODE__MASK | A6XX_TEX_CONST_0_SWAP__MASK);
                 d.dword[0] |= A6XX_TEX_CONST_0_TILE_MODE(TILE6_2);
                 d.dword[2] = A6XX_TEX_CONST_2_TYPE(A6XX_TEX_2D) | A6XX_TEX_CONST_2_PITCH(gmem->binW * a.texture->info().bytesPerPixel);
                 d.dword[3] = 0;
-                d.dword[4] = gmem->base[kt.fbTarget - 1u];
+                d.dword[4] = activeChip().gmemBase + gmem->base[kt.fbTarget - 1u];
                 d.dword[5] &= A6XX_TEX_CONST_5_DEPTH__MASK;
                 for (uint32_t w = 6; w < 16; w++) d.dword[w] = 0;
             }
@@ -916,7 +935,7 @@ void fillStream(pm4::Stream& stream, const Texture& target, const ClearWords& c,
     regs(stream, REG_A6XX_RB_2D_SRC_SOLID_C0, {c.value[0], c.value[1], c.value[2], c.value[3]});
     regs(stream, REG_A6XX_RB_2D_DST_INFO, {rb2dDstInfo(colorFmt(f), tile, f.swap, f.srgb), uint32_t(at), uint32_t(at >> 32), A6XX_RB_2D_DST_PITCH(uint32_t(L.pitch))});
     regs(stream, REG_A6XX_RB_2D_DST_FLAGS, {0, 0, 0});
-    command1(stream, CP_BLIT, cpBlit0(BLIT_OP_SCALE));
+    blit2d(stream);
 }
 
 void clearStream(pm4::Stream& stream, const Texture& target, const ClearWords& c, uint64_t ts, uint32_t level = 0, uint32_t slice = 0) {
@@ -959,7 +978,7 @@ void stencilClearStream(pm4::Stream& stream, const Texture& t, uint32_t value, u
     regs(stream, REG_A6XX_RB_2D_SRC_SOLID_C0, {value & 0xffu, 0, 0, 0});
     regs(stream, REG_A6XX_RB_2D_DST_INFO, {rb2dDstInfo(FMT6_8_UINT, TILE6_3, WZYX, false), uint32_t(at), uint32_t(at >> 32), A6XX_RB_2D_DST_PITCH(uint32_t(t.stencilPitch()))});
     regs(stream, REG_A6XX_RB_2D_DST_FLAGS, {0, 0, 0});
-    command1(stream, CP_BLIT, cpBlit0(BLIT_OP_SCALE));
+    blit2d(stream);
     eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableStencilClearFlushAt, kStencilClearFlushValue, false);
     waitForWord(stream, table + kTableStencilClearFlushAt, kStencilClearFlushValue);
     eventTimestamp(stream, PC_CCU_FLUSH_DEPTH_TS, table + kTableStencilClearDepthFlushAt, kStencilClearDepthFlushValue, false);
@@ -1154,7 +1173,8 @@ void passStart(pm4::Stream& stream, uint32_t W, uint32_t H, uint64_t table, cons
         event(stream, CACHE_INVALIDATE);
         reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD, hlsqInvalidateCmdAll());
         stream.waitForIdle();
-        for (const RegWrite& w : kStaticState) reg(stream, w.reg, w.value);
+        // (the per-chip magic registers at the chip's own values: chipStaticValue)
+        for (const RegWrite& w : kStaticState) reg(stream, w.reg, chipStaticValue(activeChip(), w.reg, w.value));
         {
             uint32_t w[3] = {setDrawState0(0, CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS, 0), 0, 0};
             stream.packet(CP_SET_DRAW_STATE, w, 3);
@@ -1679,11 +1699,19 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         reg(stream, REG_A6XX_RB_BLIT_GMEM_MSAA_CNTL, 0);
     }
     // 7. RB_RENDER_CNTL: CCUSINGLECACHELINESIZE 2 in both pipelines (tu_cmd_buffer.cc:633-693; fd6_gmem.cc:531-552), 0 in
-    // r3d_dst (tu_clear_blit.cc:1408) -- renderCntlZero for the bisect. A plain type-4: has_cp_reg_write is false here.
+    // r3d_dst (tu_clear_blit.cc:1408) -- renderCntlZero for the bisect. A plain type-4 where has_cp_reg_write is false
+    // (the A635); where it is true (the A630) through CP_REG_WRITE with TRACK_RENDER_CNTL, as both witnesses write it
+    // outside a binning pass there (fd6_gmem.cc:542-548, tu6_emit_render_cntl's tracked write)
     if (o.renderCntl) {
         uint32_t flagMrts = 0;
         for (uint32_t i = 0; i < numRt; i++) flagMrts |= mrts[i].flagPitch != 0 ? 1u << i : 0u;
-        reg(stream, REG_A6XX_RB_RENDER_CNTL, o.renderCntlZero ? 0u : rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_FLAG_MRTS(flagMrts));
+        const uint32_t cntl = o.renderCntlZero ? 0u : rbRenderCntlSysmem() | A6XX_RB_RENDER_CNTL_FLAG_MRTS(flagMrts);
+        if (activeChip().hasCpRegWrite) {
+            uint32_t w[3] = {CP_REG_WRITE_0_TRACKER(TRACK_RENDER_CNTL), REG_A6XX_RB_RENDER_CNTL, cntl};
+            stream.packet(CP_REG_WRITE, w, 3);
+        } else {
+            reg(stream, REG_A6XX_RB_RENDER_CNTL, cntl);
+        }
     }
     // 8. LRZ off (tu_lrz.cc:936-944 via a zero state; r3d :1622-1623; fd6 build_lrz with no zsbuf, fd6_emit.cc:262-270)
     // and fd6's zeroed LRZ buffer registers (emit_lrz, fd6_gmem.cc:250-260): BASE (2), PITCH, FAST_CLEAR_BUFFER_BASE (2)
@@ -1740,7 +1768,7 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
              {0, uint32_t(address), uint32_t(address >> 32), A6XX_SP_CS_PVT_MEM_PARAM_MEMSIZEPERITEM(pm.perFiber), uint32_t(pm.address),
               uint32_t(pm.address >> 32), A6XX_SP_CS_PVT_MEM_SIZE_TOTALPVTMEMSIZE(pm.perSp) | (pm.perWave ? A6XX_SP_CS_PVT_MEM_SIZE_PERWAVEMEMLAYOUT : 0u)});
         reg(stream, regHwStackOffset, A6XX_SP_CS_PVT_MEM_HW_STACK_OFFSET_OFFSET(pm.perSp));
-        loadIndirect(stream, s, ST6_SHADER, 0, std::min(s.k.instrlen, kInstrCacheSize), address);
+        loadIndirect(stream, s, ST6_SHADER, 0, std::min(s.k.instrlen, activeChip().instrCacheSize), address);
         if (s.k.numImmediates != 0) {
             std::vector<uint32_t> imm(s.k.immediates, s.k.immediates + s.k.numImmediates);
             imm.resize((imm.size() + 3) & ~size_t(3), 0);
@@ -1968,10 +1996,14 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
         reg(stream, REG_A6XX_VPC_UNKNOWN_9107, 0);
         regs(stream, REG_A6XX_GRAS_SU_POINT_MINMAX, {grasSuPointMinmax(1, 0xffc0), grasSuPointSize(16)});
         regs(stream, REG_A6XX_GRAS_SU_POLY_OFFSET_SCALE, {0, 0, 0});
-        reg(stream, REG_A6XX_RB_UNKNOWN_8A00, 0);
-        reg(stream, REG_A6XX_RB_UNKNOWN_8A10, 0);
-        reg(stream, REG_A6XX_RB_UNKNOWN_8A20, 0);
-        reg(stream, REG_A6XX_RB_UNKNOWN_8A30, 0);
+        // (the legacy shading-rate registers, which only a chip with has_legacy_pipeline_shading_rate has: the A635's
+        // gen4, not the A630; tu_pipeline.cc:3211-3216)
+        if (activeChip().hasLegacyShadingRate) {
+            reg(stream, REG_A6XX_RB_UNKNOWN_8A00, 0);
+            reg(stream, REG_A6XX_RB_UNKNOWN_8A10, 0);
+            reg(stream, REG_A6XX_RB_UNKNOWN_8A20, 0);
+            reg(stream, REG_A6XX_RB_UNKNOWN_8A30, 0);
+        }
         // a framebuffer fetch in raster order, as Metal's programmable blending reads: the rasterizer holds back a
         // fragment over one not yet written and flushes between them (turnip's rasterization_order_attachment_access,
         // tu_pipeline.cc:3351-3380 and 3955-3983: FLUSH_PER_OVERLAP_AND_OVERWRITE in sysmem, FLUSH_PER_OVERLAP in GMEM)
@@ -2073,7 +2105,10 @@ bool encodeDraw(pm4::Stream& stream, const Program& program, const RenderPass& p
     }
     if (indirect) {
         // tu_CmdDrawIndirect / tu_CmdDrawIndexedIndirect (tu_cmd_buffer.cc:6385-6423): one draw, the CP reading its
-        // words, setting VFD_INDEX_OFFSET and VFD_INSTANCE_START_OFFSET, and writing the VS's params at DST_OFF
+        // words, setting VFD_INDEX_OFFSET and VFD_INSTANCE_START_OFFSET, and writing the VS's params at DST_OFF.
+        // On a chip with indirect_draw_wfm_quirk (gen1: the A630) the micro engine is waited for first, as turnip's
+        // draw_wfm makes the pending WAIT_FOR_ME of the draw's flush happen (tu_cmd_buffer.cc:6359-6380)
+        if (activeChip().indirectDrawWfmQuirk) stream.waitForMe();
         const uint64_t args = draw.indirect->gpuAddress() + draw.indirectOffset;
         const uint32_t dstOff = vs.k.driverParamsOffsetVec4 > 0 ? uint32_t(vs.k.driverParamsOffsetVec4) : 0;
         if (draw.indexBuffer != nullptr) {
@@ -2198,9 +2233,9 @@ bool gmemPlan(const RenderPass& pass, GmemPlan* plan, std::string* why) {
         const Attachment a = attachmentOf(pass, i);
         if (a.texture == nullptr) continue;
         p.bpp[i] = a.texture->info().bytesPerPixel;
-        p.base[i] = uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu;
+        p.base[i] = uint32_t(uint64_t(gmemCcuColorOffset(activeChip().gmemBytes)) * before / bytes) & ~0x3fffu;
         before += p.bpp[i];
-        p.room[i] = (uint32_t(uint64_t(kGmemCcuColorOffset) * before / bytes) & ~0x3fffu) - p.base[i];
+        p.room[i] = (uint32_t(uint64_t(gmemCcuColorOffset(activeChip().gmemBytes)) * before / bytes) & ~0x3fffu) - p.base[i];
     }
     const uint32_t whole[4] = {0, 0, W - 1, H - 1};
     if (!gmemTiles(&p, whole)) return refuse(why, "a bin too wide for GMEM");
@@ -2328,7 +2363,7 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
     const auto [W, H] = windowOf(pass);
     // the colour cache out of the tiles' way (it is not pipelined: after a WFI, as the sysmem value is written)
     stream.waitForIdle();
-    reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlGmem());
+    reg(stream, REG_A6XX_RB_CCU_CNTL, rbCcuCntlGmem(gmemCcuColorOffset(activeChip().gmemBytes)));
     // the event blit's state common to every load and store (event_blit_setup): over the render area in granules
     // (tu6_emit_blit_scissor with align), single-sampled
     const uint32_t bx1 = std::min(alignUp(plan.area[2] + 1, kGmemAlignW), alignUp(W, kGmemAlignW)) - 1;
@@ -2390,8 +2425,8 @@ void encodeGmem(pm4::Stream& stream, const RenderPass& pass, const GmemPlan& pla
         }
         regs(stream, REG_A6XX_VSC_PRIM_STRM_ADDRESS, {uint32_t(primStrm), uint32_t(primStrm >> 32), kVscPrimPitch, kVscPrimPitch - 64});
         regs(stream, REG_A6XX_VSC_DRAW_STRM_ADDRESS, {uint32_t(drawStrm), uint32_t(drawStrm >> 32), kVscDrawPitch, kVscDrawPitch - 64});
-        reg(stream, REG_A6XX_PC_POWER_CNTL, kMagicPcPowerCntl);
-        reg(stream, REG_A6XX_VFD_POWER_CNTL, kMagicPcPowerCntl);
+        reg(stream, REG_A6XX_PC_POWER_CNTL, activeChip().magicPcPowerCntl);
+        reg(stream, REG_A6XX_VFD_POWER_CNTL, activeChip().magicPcPowerCntl);
         event(stream, UNK_2C);
         reg(stream, REG_A6XX_RB_WINDOW_OFFSET, regXY(0, 0));
         reg(stream, REG_A6XX_SP_TP_WINDOW_OFFSET, regXY(0, 0));
@@ -2653,7 +2688,7 @@ bool encodeBlit(pm4::Stream& stream, const Texture& src, uint32_t srcLevel, Blit
         regs(stream, REG_A6XX_RB_2D_DST_INFO, {rb2dDstInfo(dstFmt, TILE6_LINEAR, dstSwap, srgb), uint32_t(to), uint32_t(to >> 32), A6XX_RB_2D_DST_PITCH(uint32_t(DL.pitch))});
         regs(stream, REG_A6XX_RB_2D_DST_FLAGS, {0, 0, 0});
     }
-    command1(stream, CP_BLIT, cpBlit0(BLIT_OP_SCALE));
+    blit2d(stream);
     // what a Clear's fill does after it, and then the pass's tail: the copy is in memory when the next thing reads it
     eventTimestamp(stream, PC_CCU_FLUSH_COLOR_TS, table + kTableClearFlushAt, kClearFlushValue, false);
     waitForWord(stream, table + kTableClearFlushAt, kClearFlushValue);
@@ -2685,7 +2720,7 @@ void encodeBytes(pm4::Stream& stream, uint64_t from, uint64_t to, uint64_t lengt
         regs(stream, REG_A6XX_SP_PS_2D_SRC_FLAGS, {0, 0, 0});
         regs(stream, REG_A6XX_RB_2D_DST_INFO, {rb2dDstInfo(FMT6_8_UNORM, TILE6_LINEAR, WZYX, false), uint32_t(dbase), uint32_t(dbase >> 32), A6XX_RB_2D_DST_PITCH(dpitch)});
         regs(stream, REG_A6XX_RB_2D_DST_FLAGS, {0, 0, 0});
-        command1(stream, CP_BLIT, cpBlit0(BLIT_OP_SCALE));
+        blit2d(stream);
         from += w;
         to += w;
         length -= w;
@@ -2742,6 +2777,10 @@ bool appendDeduped(pm4::Stream& to, const pm4::Stream& from, CommandBuffer::RegS
                 }
             }
             if (runLen != 0) to.registers(h.reg + runStart, &w[i + 1 + runStart], runLen);
+        } else if (h.opcode == CP_REG_WRITE && h.count == 3) {
+            // a register write the CP tracks (RB_RENDER_CNTL on the A630, encodeInPass): one register whose value is
+            // known from the packet, left out like a type-4 write of the value the register holds
+            if (!regs.hold(w[i + 2], w[i + 3])) to.packet(h.opcode, &w[i + 1], h.count);
         } else {
             switch (h.opcode) {
             case pm4::kNop: case CP_WAIT_MEM_GTE: case CP_SKIP_IB2_ENABLE_GLOBAL: case CP_WAIT_FOR_IDLE: case CP_LOAD_STATE6_GEOM:

@@ -124,6 +124,23 @@ bt_init(void)
 	if (!PE_parse_boot_argn("bt", &enabled, sizeof(enabled)) || !enabled) {
 		return;
 	}
+	/* Fajita has its own STARTUP, never probe Redwood's TLMM on SDM845.
+	 * Keep the runtime guard even when the device-specific symbol is absent. */
+#ifdef HAKIOS_BT_FAJITA
+	return;
+#else
+	uint64_t midr = __builtin_arm_rsr64("MIDR_EL1");
+	uint32_t implementer = (midr >> 24) & 0xff, part = (midr >> 4) & 0xfff;
+	if ((implementer == 0x51 && (part == 0x802 || part == 0x803)) ||
+	    PE_state.video.v_baseAddr == 0x9d400000UL) {
+		say("bt: SDM845 refused; build BT_FAJITA for read-only pin snapshot\n");
+		return;
+	}
+#endif
+	if (enabled != 1) {
+		say("bt: unsupported mode %u; only read-only bt=1 implemented\n", enabled);
+		return;
+	}
 	if (PE_parse_boot_argn("bt_again", &value, sizeof(value)) && value <= 3600) {
 		again_seconds = value;
 	}
@@ -136,6 +153,10 @@ bt_init(void)
 	look("at start");
 	if (again_seconds != 0) {
 		again_call = thread_call_allocate(look_again, NULL);
+		if (again_call == NULL) {
+			say("bt: second snapshot allocation failed; stopped\n");
+			return;
+		}
 		clock_interval_to_deadline(again_seconds, NSEC_PER_SEC, &deadline);
 		thread_call_enter_delayed(again_call, deadline);
 	}

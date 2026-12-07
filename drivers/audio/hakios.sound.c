@@ -1502,6 +1502,10 @@ hakios_sound_dsp_up(void)
 	if (!PE_parse_boot_argn("sound", &level, sizeof(level)) || level == 0) {
 		return;
 	}
+	if (hakios_audio_is_sdm845()) {
+		printf("sound: Redwood TDM/AW88261 path refused on SDM845\n");
+		return;
+	}
 	if (level > 4) {
 		level = 4;
 	}

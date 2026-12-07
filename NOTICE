@@ -24,6 +24,9 @@ In the repository:
 - patches to UniXNU's AdrenoMetal, tools/m2v/adrenometal-ios16.patch: MIT, Copyright (c) 2026 NativeMetal contributors.
 - a patch to steelbrain's metal2vulkan, tools/m2v/metal2vulkan-hakios.patch: GPL-2.0-or-later OR LGPL-3.0-or-later, as the code it
   changes, not MIT.
+- diagnostic patches to the Linux kernel for SDM845 SMMU bring-up, tools/linux-smmu-gcc-diag.patch,
+  tools/linux-smmu-pmic-diag.patch and tools/linux-smmu-sw-state-a.patch: GPL-2.0-only, as the Linux
+  kernel code they change, not MIT.
 - userland/src/HakiosMetalCA.m: begun from vcvkk's plug-in (github.com/vcvkk/darwin-redwood, branch hakios-workspace, at eb9fdf5),
   with this tree's changes. That origin's license is "to verify" (THIRD_PARTY_LICENSES.md).
 

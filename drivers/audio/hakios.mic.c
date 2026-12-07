@@ -1824,6 +1824,10 @@ hakios_mic_dsp_up(void)
 	if (!PE_parse_boot_argn("mic", &level, sizeof(level)) || level == 0) {
 		return;
 	}
+	if (hakios_audio_is_sdm845()) {
+		printf("mic: Redwood WCD938x path refused on SDM845 (fajita uses WCD9340)\n");
+		return;
+	}
 	level = level > 4 ? 4 : level;
 	PE_parse_boot_argn("mic_secs", &mic_secs, sizeof(mic_secs));
 	PE_parse_boot_argn("mic_input", &smic_input, sizeof(smic_input));

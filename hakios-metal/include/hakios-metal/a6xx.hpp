@@ -19,6 +19,7 @@
 // descriptors, the compute values, the batch-start table, then the render path's registers and values.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 
 namespace hakios::metal::a6xx {
@@ -360,7 +361,15 @@ enum Opcode : uint32_t {
     CP_SET_VISIBILITY_OVERRIDE = 0x64,  // adreno_pm4.xml.h:298  1 word, 1 at a sysmem pass begin (tu_cmd_buffer.cc:2138-2139); undocumented
     CP_SET_MARKER = 0x65,          // adreno_pm4.xml.h:290
     CP_MEM_TO_MEM = 0x73,          // adreno_pm4.xml.h:304
+    CP_REG_WRITE = 0x6d,           // adreno_pm4.xml.h:333  a register write the CP tracks: RB_RENDER_CNTL where has_cp_reg_write (the A630)
 };
+// CP_REG_WRITE's first word: what the CP tracks the write as (fd6_gmem.cc update_render_cntl, tu6_emit_render_cntl)
+enum reg_tracker : uint32_t {
+    TRACK_RENDER_CNTL = 2,         // adreno_pm4.xml.h:574
+};
+inline constexpr uint32_t CP_REG_WRITE_0_TRACKER__MASK = 0x0000000f;                        // adreno_pm4.xml.h:2876
+inline constexpr uint32_t CP_REG_WRITE_0_TRACKER__SHIFT = 0;                                // adreno_pm4.xml.h:2877
+constexpr uint32_t CP_REG_WRITE_0_TRACKER(uint32_t v) { return (v << CP_REG_WRITE_0_TRACKER__SHIFT) & CP_REG_WRITE_0_TRACKER__MASK; }   // adreno_pm4.xml.h:2878
 
 // --- the draw's enums ----------------------------------------------------------------------------------------------------
 
@@ -1402,8 +1411,60 @@ inline constexpr uint32_t kMagicHlsqDbgEcoCntl = 0;               // not-in-head
 inline constexpr uint32_t kMagicRbUnknown8E01 = 0;                // not-in-headers: freedreno_devices.h __info14 .magic.RB_UNKNOWN_8E01
 inline constexpr uint32_t kMagicVpcDbgEcoCntl = 0x02000000;       // not-in-headers: freedreno_devices.h __info14 .magic.VPC_DBG_ECO_CNTL (33554432)
 inline constexpr uint32_t kMagicUcheUnknown0E12 = 1;              // not-in-headers: freedreno_devices.h __info14 .magic.UCHE_UNKNOWN_0E12
+// --- the chips this driver knows, chosen at run time by the kernel's chip id (chipFor) ------------------------------
+// The constants above and below are the A635's, the chip every number here was first written for, and stay what the
+// fake GPU and the tests check by default. A Chip holds the facts that differ between the A635 and the Adreno 630
+// (OnePlus 6T, SDM845), each from Mesa 25.0.7's freedreno_devices.py: the A635's row (chip_id ...06030500,
+// [a6xx_base, a6xx_gen4]) and GPUId(630) ([a6xx_base, a6xx_gen1], chip_id 0x060300ff: any patch level of 6.3.0).
+// Everything not here (tile and GMEM alignments, tile maxima, num_ccu 2, the CCU cache sizes, gmem_fast_clear, the
+// const limits, threadsize_base, max_waves, wave_granularity, cs_shared_mem_size, num_vsc_pipes 32) is the same in both rows.
+struct Chip {
+    uint32_t chipId;            // as Mesa's table and the kernel name it (Mesa matches 0x060300ff for the A630)
+    const char* name;
+    bool hasLpac;               // a6xx_gen4.has_lpac: the SP's copies of the CS id registers and HLSQ_CS_CTRL_REG1
+    bool hasCpRegWrite;         // a6xx_base true, a6xx_gen4 false: RB_RENDER_CNTL through CP_REG_WRITE (TRACK_RENDER_CNTL)
+    bool hasTexFilterCubic;     // a6xx_gen3/gen4.has_tex_filter_cubic
+    bool hasLegacyShadingRate;  // a6xx_gen4.has_legacy_pipeline_shading_rate: RB_UNKNOWN_8A00/10/20/30 (tu_pipeline.cc:3211)
+    bool indirectDrawWfmQuirk;  // a6xx_gen1.indirect_draw_wfm_quirk: CP_WAIT_FOR_ME before an indirect draw (tu_cmd_buffer.cc:6380)
+    uint32_t instrCacheSize;    // gen1 64, gen4 127
+    uint32_t fibersPerSp;       // A630 128 * 16, A635 128 * 2 * 16
+    uint32_t gmemBytes;         // what the kernel answers for GMEM_SIZE (A635 512 KiB; A630 1 MiB, Linux a6xx_catalog.c)
+    uint32_t gmemBase;          // ...and for GMEM_BASE: where GMEM is to the TP, which a descriptor over a bin adds
+                                // (turnip: physical_device->gmem_base + gmem_offset); A635 0, A630 0x100000 (hakios.adreno.c)
+    uint32_t magicPcPowerCntl, magicTpl1DbgEcoCntl, magicGrasDbgEcoCntl, magicSpChickenBits, magicUcheClientPf, magicPcModeCntl,
+        magicSpDbgEcoCntl, magicRbDbgEcoCntl, magicRbDbgEcoCntlBlit, magicHlsqDbgEcoCntl, magicRbUnknown8E01, magicVpcDbgEcoCntl,
+        magicUcheUnknown0E12;
+};
+// not-in-headers: freedreno_devices.py, the A635 row (magic_regs as listed under it)
+inline constexpr Chip kChipA635 = {
+    0x06030500, "Adreno 7c+ Gen 3 (A635)", true, false, true, true, false, 127, 128 * 2 * 16, 512 * 1024, 0,
+    1,0x05008000, 0, 0x00001400, 0x00000084, 0x1f, 0x00000006, 0x04100000, 0x04100000, 0, 0, 0x02000000, 0x00000001,
+};
+// not-in-headers: freedreno_devices.py GPUId(630): num_ccu 2, fibers_per_sp 128 * 16, magic_regs as listed under it
+inline constexpr Chip kChipA630 = {
+    0x06030000, "Adreno 630", false, true, false, false, true, 64, 128 * 16, 1024 * 1024, 0x100000,
+    1,0x00108000, 0x00000880, 0x00001430, 0x00000004, 0x1f, 0, 0x04100000, 0x05100000, 0x00080000, 0x00000001, 0, 0x10000001,
+};
+// the chip a kernel's CHIP_ID names (its speed bin above bit 32 already dropped): Mesa's matching, the exact id or the
+// 6.3.0 row with any patch level for the A630; nullptr for a chip this driver has no tables for
+constexpr const Chip* chipFor(uint32_t chipId) {
+    return chipId == kChipA635.chipId ? &kChipA635 : (chipId & 0xffffff00u) == kChipA630.chipId ? &kChipA630 : nullptr;
+}
+// The chip the encoders write for. A process has one GPU (docs/reference/metal.md), so it is chosen once, when the device
+// is opened (hakios_metal_open: the kernel's CHIP_ID through chipFor), before anything is encoded; until then, and for
+// the fake GPU unless a test says otherwise, the A635. A test that switches it switches it back (tests: ChipScope).
+inline std::atomic<const Chip*>& activeChipSlot() {
+    static std::atomic<const Chip*> chip{&kChipA635};
+    return chip;
+}
+inline const Chip& activeChip() { return *activeChipSlot().load(std::memory_order_acquire); }
+inline void setActiveChip(const Chip& chip) { activeChipSlot().store(&chip, std::memory_order_release); }
+// the value fd6_emit_static_regs / tu6_init_hw write for REG on CHIP where REG is one of the per-chip magic registers;
+// VALUE (the table's, the A635's) otherwise
+constexpr uint32_t chipStaticValue(const Chip& c, uint32_t reg, uint32_t value);
+
 // and the chip facts fd6_emit_static_regs and fd6_emit_ccu_cntl branch on
-inline constexpr bool kHasGmemFastClear = true;                   // not-in-headers: freedreno_devices.h __info14 .has_gmem_fast_clear
+inline constexpr bool kHasGmemFastClear = true;                  // not-in-headers: freedreno_devices.h __info14 .has_gmem_fast_clear
 inline constexpr bool kConcurrentResolve = false;                 // not-in-headers: freedreno_devices.h __info14 has no .concurrent_resolve (false)
 inline constexpr bool kHasEarlyPreamble = false;                  // not-in-headers: freedreno_devices.h __info14 has no .has_early_preamble (a6xx_gen4 leaves it off)
 inline constexpr uint32_t kNumCcu = 2;                            // not-in-headers: freedreno_devices.h __info14 .num_ccu
@@ -1708,6 +1769,21 @@ inline constexpr RegWrite kStaticState[] = {
     {REG_A6XX_VFD_MODE_CNTL, A6XX_VFD_MODE_CNTL_RENDER_MODE(RENDERING_PASS)},
     {REG_A6XX_VFD_MULTIVIEW_CNTL, 0},
 };
+constexpr uint32_t chipStaticValue(const Chip& c, uint32_t reg, uint32_t value) {
+    return reg == REG_A6XX_RB_DBG_ECO_CNTL ? c.magicRbDbgEcoCntl : reg == REG_A6XX_SP_DBG_ECO_CNTL ? c.magicSpDbgEcoCntl :
+           reg == REG_A6XX_TPL1_DBG_ECO_CNTL ? c.magicTpl1DbgEcoCntl : reg == REG_A6XX_VPC_DBG_ECO_CNTL ? c.magicVpcDbgEcoCntl :
+           reg == REG_A6XX_GRAS_DBG_ECO_CNTL ? c.magicGrasDbgEcoCntl : reg == REG_A6XX_HLSQ_DBG_ECO_CNTL ? c.magicHlsqDbgEcoCntl :
+           reg == REG_A6XX_SP_CHICKEN_BITS ? c.magicSpChickenBits : reg == REG_A6XX_UCHE_UNKNOWN_0E12 ? c.magicUcheUnknown0E12 :
+           reg == REG_A6XX_UCHE_CLIENT_PF ? c.magicUcheClientPf : reg == REG_A6XX_RB_UNKNOWN_8E01 ? c.magicRbUnknown8E01 :
+           reg == REG_A6XX_PC_MODE_CNTL ? c.magicPcModeCntl : value;
+}
+// the table is the A635's, value for value
+static_assert([] {
+    for (const RegWrite& w : kStaticState) {
+        if (chipStaticValue(kChipA635, w.reg, w.value) != w.value) return false;
+    }
+    return true;
+}(), "kStaticState holds the A635's magic values");
 // after CP_SET_DRAW_STATE (GRAS_LRZ_CNTL and RB_LRZ_CNTL are written twice, as Gallium does)
 inline constexpr RegWrite kStaticStateAfterDrawState[] = {
     {REG_A6XX_VPC_SO_STREAM_CNTL, 0},
@@ -4086,12 +4162,20 @@ constexpr uint32_t binControlGmem(bool lrzFeedback, uint32_t binw, uint32_t binh
 // RB_CCU_CNTL for tiled rendering: the colour cache shrunk to its GMEM fraction and moved to GMEM's end, so the tiles
 // own everything below it (tu_cmd_buffer.cc tu6_emit_ccu_cntl, gmem: ccu_offset_gmem = gmem - num_ccu * color cache /
 // fraction); depth cache unused (no depth attachment in a GMEM pass here). 0x3c400000 on this chip
-constexpr uint32_t kGmemCcuColorOffset = kGmemBytes - kNumCcu * kSysmemPerCcuColorCacheSize / kGmemCcuColorCacheFraction;
-constexpr uint32_t rbCcuCntlGmem() {
-    return (kHasGmemFastClear ? 0u : A6XX_RB_CCU_CNTL_GMEM_FAST_CLEAR_DISABLE) | A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI(kGmemCcuColorOffset >> 21) |
-           A6XX_RB_CCU_CNTL_COLOR_CACHE_SIZE(CCU_CACHE_SIZE_QUARTER) | A6XX_RB_CCU_CNTL_COLOR_OFFSET(kGmemCcuColorOffset & 0x1fffff);
+// (for a chip of GMEM_BYTES: the colour cache's offset, which is also where the tiles' room ends)
+constexpr uint32_t gmemCcuColorOffset(uint32_t gmemBytes) {
+    return gmemBytes - kNumCcu * kSysmemPerCcuColorCacheSize / kGmemCcuColorCacheFraction;
+}
+constexpr uint32_t kGmemCcuColorOffset = gmemCcuColorOffset(kGmemBytes);
+constexpr uint32_t rbCcuCntlGmem(uint32_t colorOffset = kGmemCcuColorOffset) {
+    return (kHasGmemFastClear ? 0u : A6XX_RB_CCU_CNTL_GMEM_FAST_CLEAR_DISABLE) | A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI(colorOffset >> 21) |
+           A6XX_RB_CCU_CNTL_COLOR_CACHE_SIZE(CCU_CACHE_SIZE_QUARTER) | A6XX_RB_CCU_CNTL_COLOR_OFFSET(colorOffset & 0x1fffff);
 }
 static_assert(rbCcuCntlGmem() == 0x3c400000, "the GMEM CCU layout turnip computes for this chip");
+// the A630's 1 MiB: offset 0xf8000 (0x100000 - 2 * 0x10000 / 4; tu_device.cc ccu_offset_gmem = gmem_size - the
+// colour cache's GMEM share), below 2 MiB so the _HI field stays 0: 0xf8 (the offset >> 12) at bit 23, and QUARTER
+static_assert(gmemCcuColorOffset(kChipA630.gmemBytes) == 0xf8000, "the A630's colour cache in GMEM");
+static_assert(rbCcuCntlGmem(gmemCcuColorOffset(kChipA630.gmemBytes)) == 0x7c400000, "the GMEM CCU layout turnip computes for the A630");
 
 // hardware binning (fd6_gmem.cc emit_binning_pass, update_vsc_pipe, fd6_emit_tile_prep): the binning pass runs every draw's
 // vertex stage once over the whole window and the VSC writes, for each pipe of bins, which draws and primitives reach

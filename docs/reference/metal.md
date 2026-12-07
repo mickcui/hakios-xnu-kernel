@@ -131,6 +131,11 @@ Every argument is in [the catalogue](../boot-args.md), which is made from the so
 | `fb_hz=120`, `fb_threads=6`, `fb_measure=1` | framebuffer | the driver's beat at the panel's rate, six processors scaling a frame onto the panel, the panel's own rate measured once |
 | `fb_beam=1` | framebuffer | the default: each thread's rows are written behind the panel's scan line. `fb_beam=0`: whenever the beat comes, as before. [Tearing](metal-measurements.md#tearing) |
 
+On fajita (SDM845), `devices/fajita/metal.args` sets `fb_hz=60 fb_threads=3` and leaves `fb_intf` unset.
+The active command-mode route uses CTL0, LM0, PP0 and DSI0. PP0's read line advances with autorefresh enabled,
+external TE disabled and tearcheck disabled. The CPU copies on a software beat. The PP diagnostic reads a
+different register layout from the video-mode INTF used by `fb_measure` and `fb_beam`. [Fajita measurements](../fajita-display-diag.md)
+
 And one sysctl: `kern.hakios.fb_surface`, the IOSurface last put on the panel.
 
 ## Measure

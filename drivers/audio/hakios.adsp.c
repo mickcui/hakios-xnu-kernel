@@ -3268,6 +3268,10 @@ hakios_adsp_init(void)
 	if (last_step == 0 && (!PE_parse_boot_argn("adsp", &on, sizeof(on)) || on != 1)) {
 		return;
 	}
+	if (hakios_audio_is_sdm845()) {
+		printf("adsp: Redwood DSP path refused on SDM845; use audio_probe for preflight only\n");
+		return;
+	}
 	if (pe_arm_get_soc_base_phys() != HAKIOS_SOC_BASE) {
 		printf("adsp: adsp=1 and adsp_step=N are for the phone's audio DSP, and this is not the phone\n");
 		return;

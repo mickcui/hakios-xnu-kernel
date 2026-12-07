@@ -1,4 +1,5 @@
 #include "hakios-metal/compiler.hpp"
+#include "hakios-metal/a6xx.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -7,6 +8,8 @@
 #include <mutex>
 
 #ifdef HAKIOS_METAL_MESA
+#include <fcntl.h>
+#include <unistd.h>
 // Mesa's headers carry their own C++ guards (and templates behind them: no extern "C" around these) and are not clean
 // under -Wextra, so the Makefile hands them in as system headers (tools/compiler.mk)
 #include "nir.h"
@@ -51,12 +54,14 @@ namespace {
 
 std::mutex gCompilerLock;   // ir3 keeps state in the compiler object; one compilation at a time
 
-// one compiler for the chip, as the kernel names it: Mesa's table resolves 0x06030500 to the Adreno 7c+ Gen 3 row
+// one compiler for the chip, as the kernel names it (a6xx::activeChip(), set when the device opens): Mesa's table
+// resolves 0x06030500 to the Adreno 7c+ Gen 3 row and 0x0603000x to GPUId(630). Made at the first compilation, so the
+// chip must be chosen before then; a process has one GPU and so one chip.
 ir3_compiler* theCompiler() {
     static ir3_compiler* compiler = [] {
         fd_dev_id id{};
         id.gpu_id = 0;
-        id.chip_id = a6xx::kChipId;
+        id.chip_id = a6xx::activeChip().chipId;
         // A framebuffer fetch (nir_texop_txf_ms_fb) through the FS's own texture table, at the slot after its last
         // texture, as turnip has it (tu_device.cc: -1): the zero default would make it a bindless read of descriptor
         // set 0, which this driver never binds
@@ -1070,7 +1075,7 @@ bool hasCompiler() { return theCompiler() != nullptr; }
 std::unique_ptr<CompiledKernel> compileAir(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants) {
     std::lock_guard<std::mutex> g(gCompilerLock);
     if (theCompiler() == nullptr) {
-        refuse(why, "ir3 has no compiler for chip 0x06030500");
+        refuse(why, std::string("ir3 has no compiler for chip ") + a6xx::activeChip().name);
         return nullptr;
     }
     Translation t;
@@ -1167,6 +1172,12 @@ std::string stageCacheName(const void* bitcode, size_t size, const FunctionConst
     const uint32_t layout[3] = {uint32_t(sizeof(Stage)), uint32_t(sizeof(Kernel)), iboBase};
     mix(kCacheBuild, strlen(kCacheBuild));
     mix(layout, sizeof(layout));
+    // and a chip other than the A635: its stage served to another chip from a shared seed would be the wrong machine
+    // code (the A635's names stay as they were, so its caches and seeds still hit)
+    if (&a6xx::activeChip() != &a6xx::kChipA635) {
+        const uint32_t chip = a6xx::activeChip().chipId;
+        mix(&chip, sizeof(chip));
+    }
     mix(bitcode, size);
     for (const FunctionConstant& c : constants) {
         mix(&c.index, sizeof(c.index));
@@ -1191,7 +1202,11 @@ std::string stageCacheWritable(const std::string& name) {
 void stageCacheSave(const std::string& path, const CompiledStage& s) {
     CacheWriter w;
     w.u32(kCacheMagic);
-    w.raw(&s.stage, sizeof(s.stage));
+    // These addresses belong to the compiling process. stageCacheLoad rebinds all four.
+    Stage stored = s.stage;
+    stored.k.words = stored.k.immediates = nullptr;
+    stored.k.name = stored.k.source = nullptr;
+    w.raw(&stored, sizeof(stored));
     w.u32(uint32_t(s.words.size()));
     w.raw(s.words.data(), s.words.size() * 4);
     w.u32(uint32_t(s.immediates.size()));
@@ -1218,12 +1233,19 @@ void stageCacheSave(const std::string& path, const CompiledStage& s) {
     w.u32(s.writesMemory ? 1 : 0);
     w.str(s.name);
     w.str(s.listing);
-    const std::string tmp = path + ".tmp";
-    FILE* f = fopen(tmp.c_str(), "wb");
-    if (f == nullptr) return;
+    // Another Metal client may be compiling the same key. Publish only our own complete file.
+    const std::string tmp = path + "." + std::to_string(getpid()) + ".tmp";
+    int fd = open(tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0666);
+    if (fd < 0) return;
+    FILE* f = fdopen(fd, "wb");
+    if (f == nullptr) {
+        close(fd);
+        remove(tmp.c_str());
+        return;
+    }
     const bool written = fwrite(w.out.data(), 1, w.out.size(), f) == w.out.size();
-    fclose(f);
-    if (!written || rename(tmp.c_str(), path.c_str()) != 0) remove(tmp.c_str());
+    const bool closed = fclose(f) == 0;
+    if (!written || !closed || rename(tmp.c_str(), path.c_str()) != 0) remove(tmp.c_str());
 }
 
 std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path) {
@@ -1279,7 +1301,7 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
                                            const KnownBuffer* known) {
     std::lock_guard<std::mutex> g(gCompilerLock);
     if (theCompiler() == nullptr) {
-        refuse(why, "ir3 has no compiler for chip 0x06030500");
+        refuse(why, std::string("ir3 has no compiler for chip ") + a6xx::activeChip().name);
         return nullptr;
     }
     const std::string name = stageCacheName(bitcode, size, constants, iboBase, known);
@@ -1294,7 +1316,16 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
             const std::string dir(p, colon != nullptr ? size_t(colon - p) : strlen(p));
             p = colon != nullptr ? colon + 1 : nullptr;
             if (dir.empty()) continue;
-            if (std::unique_ptr<CompiledStage> s = stageCacheLoad(dir + name)) return s;
+            if (std::unique_ptr<CompiledStage> s = stageCacheLoad(dir + name)) {
+                // compileStage holds gCompilerLock. One positive receipt per process avoids flooding the boot log.
+                static bool reported = false;
+                if (!reported) {
+                    std::fprintf(stderr, "hakios-metal: first read-only stage seed hit %s (pid %ld, chip table %#x)\n",
+                                 name.c_str() + 1, long(getpid()), a6xx::activeChip().chipId);
+                    reported = true;
+                }
+                return s;
+            }
         }
     }
     std::unique_ptr<CompiledStage> with = compileStageOnce(bitcode, size, why, constants, iboBase, known);

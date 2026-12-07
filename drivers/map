@@ -9,6 +9,9 @@
 # Subsystems: input storage gpu camera haptic audio power wifi bluetooth modem net core
 
 input    bsd/dev/hakios.goodix.c
+input    bsd/dev/hakios.rmi4.c
+input    bsd/dev/hakios.hidres.c
+input    iokit/Kernel/hakios.hidresource.cpp
 input    bsd/dev/hakios.focaltech_fw.h
 input    bsd/dev/hakios.input.c
 input    bsd/dev/hakios.buttons.c
@@ -17,20 +20,27 @@ input    bsd/dev/hakios.virtio_input.c
 storage  bsd/dev/hakios.ufs.c
 storage  bsd/dev/hakios.ufshc.c
 storage  bsd/dev/hakios.ufshc.h
+storage  bsd/dev/hakios.ufs_write.c
+storage  bsd/dev/hakios.ufs_write.h
 storage  bsd/dev/hakios.sparse.c
 storage  bsd/dev/hakios.image.c
 storage  bsd/dev/hakios.apfs_check.c
 storage  bsd/dev/hakios.virtio_blk.c
 
 gpu      bsd/dev/hakios.adreno.c
+gpu      bsd/dev/hakios.dsibl.c
 gpu      iokit/Kernel/hakios.gpu.cpp
 
 camera   bsd/dev/hakios.camera.c
+camera   bsd/dev/hakios.camera845.c
 camera   bsd/dev/hakios.torch.c
+camera   bsd/dev/hakios.torch8998.c
 
 haptic   bsd/dev/hakios.haptic.c
+haptic   bsd/dev/hakios.haptic8998.c
 
 audio    bsd/dev/hakios.adsp.c
+audio    bsd/dev/hakios.adsp845.c
 audio    bsd/dev/hakios.audio.c
 audio    bsd/dev/hakios.sound.c
 audio    bsd/dev/hakios.speaker.c
@@ -40,7 +50,9 @@ audio    bsd/dev/hakios.guard.c
 
 power    bsd/dev/hakios.battery.c
 power    iokit/Kernel/hakios.battery.cpp
+power    bsd/dev/hakios.fg8998.c
 power    bsd/dev/hakios.cpufreq.c
+power    bsd/dev/hakios.thermal_sdm845.c
 
 wifi     bsd/dev/hakios.wifi.c
 wifi     bsd/dev/hakios.wlfw.c
@@ -60,6 +72,7 @@ net      bsd/dev/hakios.virtio_net.c
 
 core     bsd/dev/hakios.version.c
 core     bsd/dev/hakios.platform.c
+core     bsd/dev/hakios.health.c
 core     bsd/dev/hakios.stubs.c
 core     iokit/Kernel/hakios.stubs.cpp
 core    bsd/dev/hakios.socinfo.c
@@ -67,3 +80,7 @@ power   bsd/dev/hakios.thermal.c
 power   bsd/dev/hakios.pmic.c
 power   bsd/dev/hakios.battguard.c
 bluetooth bsd/dev/hakios.bt.c
+bluetooth bsd/dev/hakios.bt3990.c
+bluetooth bsd/dev/hakios.bthci.c
+bluetooth bsd/dev/hakios.btsk.c
+bluetooth iokit/Kernel/hakios.bluetooth.cpp

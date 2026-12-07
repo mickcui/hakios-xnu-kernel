@@ -212,10 +212,10 @@ void hakios_metal_buffer_counts(unsigned* made, unsigned* reused, unsigned long 
 
 const char* hakios_metal_error(void) { return lastError.c_str(); }
 
-// Tiles, GMEM offsets and the shader compiler are built for one chip (a6xx.hpp). A kernel that does not say (0) is taken at its
-// word that it is that one: only a chip it names as another is refused, so that the window server stays on OpenGL ES there.
-bool hakios_metal_chip_known(uint32_t chip) { return chip == 0 || chip == a6xx::kChipId; }
-static bool chipKnown(uint32_t chip) { return hakios_metal_chip_known(chip); }
+// Tiles, GMEM offsets and the shader compiler are built for the chips a6xx.hpp has tables for (a6xx::chipFor: the A635 and
+// the A630). A kernel that does not say (0) is taken at its word that it is the A635, the first: only a chip it names as
+// one without tables is refused, so that the window server stays on OpenGL ES there.
+bool hakios_metal_chip_known(uint32_t chip) { return chip == 0 || a6xx::chipFor(chip) != nullptr; }
 
 static hakios_metal_device* deviceOn(std::unique_ptr<Transport> t) {
     auto* d = new hakios_metal_device;
@@ -233,14 +233,28 @@ hakios_metal_device* hakios_metal_open(void) {
         return nullptr;
     }
     hakios_metal_device* d = deviceOn(std::move(t));
-    if (!chipKnown(d->gpu->chipId())) {
-        char text[160];
-        snprintf(text, sizeof(text), "the GPU's chip ID is %#x: the tables of this driver are the Adreno's of chip ID %#x (a6xx.hpp), another's would hang it",
-                 d->gpu->chipId(), a6xx::kChipId);
+    const uint32_t id = d->gpu->chipId();
+    const a6xx::Chip* chip = id == 0 ? &a6xx::kChipA635 : a6xx::chipFor(id);
+    if (chip == nullptr) {
+        char text[200];
+        snprintf(text, sizeof(text), "the GPU's chip ID is %#x: this driver has tables for the A635 (%#x) and the A630 (%#x, any patch level) "
+                 "only (a6xx.hpp), another's would hang it", id, a6xx::kChipA635.chipId, a6xx::kChipA630.chipId);
         failed(text);
         delete d;
         return nullptr;
     }
+    // the GMEM the tiles are laid out in must be the one the kernel has: a table that disagrees is the wrong table
+    uint64_t gmemSize = 0, gmemBase = 0;
+    const bool saysSize = d->gpu->param(kParamGmemSize, &gmemSize) == 0, saysBase = d->gpu->param(kParamGmemBase, &gmemBase) == 0;
+    if ((saysSize && gmemSize != chip->gmemBytes) || (saysBase && gmemBase != chip->gmemBase)) {
+        char text[200];
+        snprintf(text, sizeof(text), "the kernel's GMEM is %#llx bytes at %#llx, the %s's table says %#x at %#x: refused",
+                 (unsigned long long) gmemSize, (unsigned long long) gmemBase, chip->name, chip->gmemBytes, chip->gmemBase);
+        failed(text);
+        delete d;
+        return nullptr;
+    }
+    a6xx::setActiveChip(*chip);
     return d;
 #endif
 #endif
@@ -1623,7 +1637,70 @@ void hakios_metal_cb_commit(hakios_metal_cb* cb, void (*callback)(hakios_metal_c
     cb->cb->commit();
 }
 
+namespace {
+// A completion may run synchronously inside commit (submission failure), or on the
+// queue waiter before the deferred commit job has retired. Neither may call client
+// code yet: it can free CB, or wait for the very job that is running it.
+thread_local const CommandBuffer* completingSubmission = nullptr;
+struct SubmissionCompletion {
+    std::mutex lock;
+    bool armed = false, completed = false;
+    hakios_metal_cb* cb;
+    void (*callback)(hakios_metal_cb*, void*);
+    void* context;
+    void deliver() {
+        if (callback == nullptr) return;
+        auto* previous = completingSubmission;
+        completingSubmission = cb->cb.get();
+        callback(cb, context);
+        completingSubmission = previous;
+    }
+    void finish() {
+        {
+            std::lock_guard<std::mutex> g(lock);
+            completed = true;
+            if (!armed) return;
+        }
+        deliver();
+    }
+    void arm() {
+        {
+            std::lock_guard<std::mutex> g(lock);
+            armed = true;
+            if (!completed) return;
+        }
+        deliver();
+    }
+};
+}  // namespace
+
+void hakios_metal_cb_commit_scheduled(hakios_metal_cb* cb,
+                                     void (*scheduled)(hakios_metal_cb*, void*),
+                                     void (*completed)(hakios_metal_cb*, void*), void* context) {
+    auto completion = std::make_shared<SubmissionCompletion>();
+    completion->cb = cb;
+    completion->callback = completed;
+    completion->context = context;
+    // Keep the core alive even if a synchronous client completion frees the C handle.
+    auto core = cb->cb;
+    auto submit = [core, completion] {
+        core->addCompletedHandler([completion](CommandBuffer&) { completion->finish(); });
+        core->commit();
+    };
+    if (deferring(cb)) {
+        cb->deferrer->post(&cb->pending, std::move(submit));
+        syncOne(cb);  // CPU recording + this commit only, never the GPU fence wait
+    } else {
+        submit();
+    }
+    // Terminal submission failure also releases waiters (status/error distinguish
+    // it from an established fence). Publish before enabling ANY client completion.
+    if (scheduled != nullptr) scheduled(cb, context);
+    completion->arm();  // may free CB; no access to the handle after this point
+}
+
 void hakios_metal_cb_wait(hakios_metal_cb* cb) {
+    if (completingSubmission == cb->cb.get()) return;  // a completion cannot wait for itself
     syncOne(cb);
     cb->cb->waitUntilCompleted();
 }

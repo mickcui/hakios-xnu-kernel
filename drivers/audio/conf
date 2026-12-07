@@ -11,6 +11,11 @@ driver ADSP
 	help    the audio DSP started and linked (adsp=1, adsp_step=N); the battery's state comes through it too.
 	help    Needs the DSP's firmware from the phone (fw-audio/)
 
+driver ADSP845
+	file    bsd/dev/hakios.adsp845.c
+	default n
+	help    OnePlus 6T SDM845 ADSP + APR/AFE/ADM/ASM + QUAT_MI2S TFA9894 speaker (-20 dBFS cap) + WCD9340/SLIMbus mic (adsp8=N)
+
 driver SPEAKER
 	file    bsd/dev/hakios.speaker.c
 	help    the two speaker amplifiers on I2C, and their watch of temperature and battery

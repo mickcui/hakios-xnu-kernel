@@ -343,6 +343,28 @@ audio_recording_init(void)
 	    loader_sound[0]);
 }
 
+/* audio_probe=1: pins only; =2: MBN layout and pins. Neither enables playback.
+ * audio_after=0..120: preflight delay in seconds (default 20).
+ */
+bool
+hakios_audio_probe_options(uint32_t *requested, uint32_t *after)
+{
+	*requested = 0;
+	*after = 20;
+	if (!PE_parse_boot_argn("audio_probe", requested, sizeof(*requested)) || !*requested) return false;
+	(void)PE_parse_boot_argn("audio_after", after, sizeof(*after));
+	return true;
+}
+
+bool
+hakios_audio_is_sdm845(void)
+{
+	uint64_t midr = __builtin_arm_rsr64("MIDR_EL1");
+	uint32_t implementer = (midr >> 24) & 0xff, part = (midr >> 4) & 0xfff;
+	return (implementer == 0x51 && (part == 0x802 || part == 0x803)) ||
+	       PE_state.video.v_baseAddr == 0x9d400000UL;
+}
+
 void
 hakios_audio_init(void)
 {
@@ -355,6 +377,8 @@ hakios_audio_init(void)
 	report_call = thread_call_allocate(audio_report, NULL);
 	audio_recording_init();
 	hakios_virtio_sound_init();
+	hakios_audio_sdm845_init();
+	hakios_audio_adsp_init();
 	hakios_speaker_init();
 	hakios_haptic_init();
 	hakios_torch_init();

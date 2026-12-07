@@ -33,6 +33,7 @@
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <math.h>
 #include <notify.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -346,6 +347,10 @@ static const char shadow_blur_source[] =
     "  gl_FragData[0] = (q0 + q1 + q2 + q3) * 0.25;\n"
     "}\n";
 
+/* glsb3=1 only. Record the GLES renderer's own answer after the table experiment,
+ * before any glyes override. A table entry alone does not prove CA requested it. */
+static unsigned sb3_query_enabled, sb3_answers;
+
 static void
 give_the_renderer_a_shader(unsigned function, const char *source)
 {
@@ -441,6 +446,12 @@ my_function_supported(void *context)
 	int supported = orig_function_supported(context);
 	uint8_t function = *(*(uint8_t **)((char *)context + 0x10) + 0x10);
 
+	if (function == 40 && __atomic_load_n(&sb3_query_enabled, __ATOMIC_ACQUIRE)) {
+		unsigned bit = supported ? 2u : 1u;
+		if (!(__atomic_fetch_or(&sb3_answers, bit, __ATOMIC_RELAXED) & bit)) {
+			say("hakios: GLES sb3 query: renderer support=%d before override\n", !!supported);
+		}
+	}
 	if (!supported && function < 90 && say_yes[function] && gl_loaded) {
 		if (!said[function]) {
 			said[function] = 1;
@@ -535,6 +546,7 @@ window_server_fixes(void)
 			if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 &&
 			    strstr(arguments, "glsb3=1") != NULL) {
 				give_the_renderer_a_shader(40, shadow_blur_source);
+				__atomic_store_n(&sb3_query_enabled, 1u, __ATOMIC_RELEASE);
 			}
 		}
 	}
@@ -886,6 +898,29 @@ send_button(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
 	CFRelease(event);
 }
 
+/* The three physical positions are absolute state, not consumer mute key presses.
+ * This notification does not set SpringBoard's ringer or vibration policy. */
+static void
+publish_slider(const struct hakios_touch *t)
+{
+	static int token = NOTIFY_TOKEN_INVALID, last = -1;
+	const char *name = "com.hakios.slider.position";
+
+	if (t->type != HAKIOS_SLIDER_STATE || t->finger > HAKIOS_SLIDER_RING || t->x || t->y ||
+	    last == (int)t->finger) {
+		return;
+	}
+	if (token == NOTIFY_TOKEN_INVALID && notify_register_check(name, &token) != NOTIFY_STATUS_OK) {
+		token = NOTIFY_TOKEN_INVALID;
+		return;
+	}
+	if (notify_set_state(token, t->finger) != NOTIFY_STATUS_OK || notify_post(name) != NOTIFY_STATUS_OK) {
+		return;
+	}
+	last = (int)t->finger;
+	say("hakios: input: slider position %u (0 silent, 1 vibrate, 2 ring); policy bridge pending\n", t->finger);
+}
+
 /*
  * Boot-arg touch_lat=1: a line for every touch sample, "tl: i TYPE posted US read US sent US" -- when
  * the kernel stamped it, when this thread had it, when the event system had the event -- in
@@ -908,6 +943,7 @@ input_thread(__unused void *arg)
 	IOHIDServiceClientRef screen = NULL, buttons = NULL;
 	struct hakios_touch t;
 	unsigned count = 0, waking = 0;         /* waking: the fingers whose touch went into waking the display */
+	uint64_t slider_snapshot_at = 0;
 	int device;
 
 	pthread_setname_np("redwood input");
@@ -948,13 +984,28 @@ input_thread(__unused void *arg)
 		return NULL;
 	}
 
+	{
+		int position = -1;
+		size_t size = sizeof(position);
+		uint64_t sampled_at = mach_absolute_time();
+		if (sysctlbyname("kern.hakios.slider_position", &position, &size, NULL, 0) == 0 &&
+		    size == sizeof(position) && position >= HAKIOS_SLIDER_SILENT && position <= HAKIOS_SLIDER_RING) {
+			struct hakios_touch initial = { .time = sampled_at, .type = HAKIOS_SLIDER_STATE, .finger = (uint32_t)position };
+			publish_slider(&initial);
+			slider_snapshot_at = sampled_at;
+		}
+	}
 	while (read(device, &t, sizeof(t)) == (ssize_t)sizeof(t)) {
 		uint64_t read_at = mach_absolute_time();
 
 		if (count++ < 4) {
 			say("hakios: input: sample type %u finger %u at %u %u\n", t.type, t.finger, t.x, t.y);
 		}
-		if (t.type > HAKIOS_TOUCH_UP) {
+		if (t.type == HAKIOS_SLIDER_STATE) {
+			if (t.time >= slider_snapshot_at) {
+				publish_slider(&t);
+			}
+		} else if (t.type == HAKIOS_BUTTON_DOWN || t.type == HAKIOS_BUTTON_UP) {
 			if (buttons != NULL) {
 				send_button(buttons, &t);
 			}
@@ -1161,6 +1212,322 @@ watch_metallib_lookups(const char *arguments)
 	    ca_metallib ? ca_metallib : "");
 }
 
+static void
+brightness_send_level(float level)
+{
+	static int last_sent = -1;
+	if (level < 0.0f) level = 0.0f;
+	if (level > 1.0f) level = 1.0f;
+	int dbv = 2 + (int)(level * level * 1021.0f + 0.5f);
+	if (dbv < 2) dbv = 2;
+	if (dbv > 1023) dbv = 1023;
+	if (dbv == last_sent) return;
+	if (sysctlbyname("kern.hakios_brightness", NULL, NULL, &dbv, sizeof(dbv)) == 0) {
+		last_sent = dbv;
+	}
+}
+
+static void
+brightness_handle_set_prop(id prop, id key)
+{
+	if (key != NULL && prop != NULL && CFGetTypeID((CFTypeRef)key) == CFStringGetTypeID() &&
+	    CFStringCompare((CFStringRef)key, CFSTR("DisplayBrightness"), 0) == kCFCompareEqualTo &&
+	    CFGetTypeID((CFTypeRef)prop) == CFDictionaryGetTypeID()) {
+		CFNumberRef val = CFDictionaryGetValue((CFDictionaryRef)prop, CFSTR("Brightness"));
+		float num = -1.0f;
+		if (val != NULL && CFGetTypeID(val) == CFNumberGetTypeID() &&
+		    CFNumberGetValue(val, kCFNumberFloatType, &num) && num >= 0.0f && num <= 1.0f) {
+			brightness_send_level(num);
+		}
+	}
+}
+
+static bool
+brightness_is_avail_key(id key)
+{
+	return key != NULL && CFGetTypeID((CFTypeRef)key) == CFStringGetTypeID() &&
+	    CFStringCompare((CFStringRef)key, CFSTR("CBBrightnessControlAvailable"), 0) == kCFCompareEqualTo;
+}
+
+typedef id (*cb_set_prop_t)(id self, SEL sel, id prop, id key);
+typedef id (*cb_copy_prop_t)(id self, SEL sel, id key);
+typedef id (*cb_set_prop_client_t)(id self, SEL sel, id prop, id key, id client);
+typedef id (*cb_copy_prop_client_t)(id self, SEL sel, id key, id client);
+static cb_set_prop_t orig_cb_set_prop;
+static cb_copy_prop_t orig_cb_copy_prop;
+static cb_set_prop_client_t orig_cb_set_prop_client;
+static cb_copy_prop_client_t orig_cb_copy_prop_client;
+
+static id
+my_cb_set_prop(id self, SEL sel, id prop, id key)
+{
+	id res = orig_cb_set_prop(self, sel, prop, key);
+	brightness_handle_set_prop(prop, key);
+	return res;
+}
+
+static id
+my_cb_copy_prop(id self, SEL sel, id key)
+{
+	if (brightness_is_avail_key(key)) {
+		static int logged;
+		if (logged++ < 4) {
+			say("hakios: brightness: BrightnessSystem CBBrightnessControlAvailable -> YES\n");
+		}
+		return (id)CFRetain(kCFBooleanTrue);
+	}
+	return orig_cb_copy_prop(self, sel, key);
+}
+
+static id
+my_cb_set_prop_client(id self, SEL sel, id prop, id key, id client)
+{
+	id res = orig_cb_set_prop_client(self, sel, prop, key, client);
+	brightness_handle_set_prop(prop, key);
+	return res;
+}
+
+static id
+my_cb_copy_prop_client(id self, SEL sel, id key, id client)
+{
+	if (brightness_is_avail_key(key)) {
+		static int logged;
+		if (logged++ < 4) {
+			say("hakios: brightness: BrightnessSystemInternal CBBrightnessControlAvailable -> YES\n");
+		}
+		return (id)CFRetain(kCFBooleanTrue);
+	}
+	return orig_cb_copy_prop_client(self, sel, key, client);
+}
+
+static void *
+brightness_bridge_thread(__unused void *arg)
+{
+	bool hooked_bs = false, hooked_bsi = false;
+	for (int i = 0; i < 60 && (!hooked_bs || !hooked_bsi); i++) {
+		if (!hooked_bs) {
+			Class cls = objc_getClass("BrightnessSystem");
+			if (cls != Nil) {
+				Method mset = class_getInstanceMethod(cls, sel_registerName("setProperty:forKey:"));
+				Method mcopy = class_getInstanceMethod(cls, sel_registerName("copyPropertyForKey:"));
+				if (mset != NULL) {
+					orig_cb_set_prop = (cb_set_prop_t)method_setImplementation(mset, (IMP)my_cb_set_prop);
+					hooked_bs = true;
+				}
+				if (mcopy != NULL) {
+					orig_cb_copy_prop = (cb_copy_prop_t)method_setImplementation(mcopy, (IMP)my_cb_copy_prop);
+				}
+				if (hooked_bs) {
+					say("hakios: brightness: hooked BrightnessSystem (set=%d copy=%d)\n",
+					    orig_cb_set_prop != NULL, orig_cb_copy_prop != NULL);
+				}
+			}
+		}
+		if (!hooked_bsi) {
+			Class cls = objc_getClass("BrightnessSystemInternal");
+			if (cls != Nil) {
+				Method mset = class_getInstanceMethod(cls, sel_registerName("setProperty:forKey:client:"));
+				Method mcopy = class_getInstanceMethod(cls, sel_registerName("copyPropertyForKey:client:"));
+				if (mset != NULL) {
+					orig_cb_set_prop_client = (cb_set_prop_client_t)method_setImplementation(mset, (IMP)my_cb_set_prop_client);
+				}
+				if (mcopy != NULL) {
+					orig_cb_copy_prop_client = (cb_copy_prop_client_t)method_setImplementation(mcopy, (IMP)my_cb_copy_prop_client);
+				}
+				if (mset != NULL || mcopy != NULL) {
+					hooked_bsi = true;
+					say("hakios: brightness: hooked BrightnessSystemInternal (set=%d copy=%d)\n",
+					    orig_cb_set_prop_client != NULL, orig_cb_copy_prop_client != NULL);
+				}
+			}
+		}
+		if (!hooked_bs || !hooked_bsi) {
+			usleep(500000);
+		}
+	}
+	if (!hooked_bs && !hooked_bsi) {
+		say("hakios: brightness: BrightnessSystem classes not found within 30 s\n");
+	}
+	return NULL;
+}
+
+static void
+brightness_bridge_start(void)
+{
+	pthread_t th;
+	if (pthread_create(&th, NULL, brightness_bridge_thread, NULL) == 0) {
+		pthread_detach(th);
+	}
+}
+
+/*
+ * CoreBrightness bridge for dsibl=1 (OnePlus 6T Control Center & Settings slider -> sysctl kern.hakios.brightness).
+ * Adopted from kiwiiiii-eth/hakios-xnu-kernel (fajita).
+ */
+static IMP orig_dsibl_bs_set[2];
+static IMP orig_dsibl_bs_copy[2];
+static unsigned dsibl_bs_said, dsibl_bs_got_said, dsibl_bs_last = 0xffffffffu;
+static double dsibl_bs_level = -1;
+
+static double
+dsibl_bs_number(CFTypeRef value, bool *found)
+{
+	double d = 0;
+
+	*found = false;
+	if (value == NULL) {
+		return 0;
+	}
+	if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+		*found = CFNumberGetValue((CFNumberRef)value, kCFNumberDoubleType, &d);
+	} else if (CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+		static const CFStringRef keys[] = { CFSTR("Brightness"), CFSTR("DisplayBrightness"), CFSTR("Value") };
+
+		for (unsigned i = 0; i < sizeof(keys) / sizeof(keys[0]) && !*found; i++) {
+			CFTypeRef inner = CFDictionaryGetValue((CFDictionaryRef)value, keys[i]);
+
+			if (inner != NULL && CFGetTypeID(inner) == CFNumberGetTypeID()) {
+				*found = CFNumberGetValue((CFNumberRef)inner, kCFNumberDoubleType, &d);
+			} else if (inner != NULL && CFGetTypeID(inner) == CFStringGetTypeID()) {
+				d = CFStringGetDoubleValue((CFStringRef)inner);
+				*found = true;
+			}
+		}
+	}
+	return d;
+}
+
+static void
+dsibl_bs_set_property(id self, SEL selector, id value, id key, unsigned which)
+{
+	char name[64] = { 0 };
+
+	if (key != NULL && CFGetTypeID((CFTypeRef)key) == CFStringGetTypeID()) {
+		CFStringGetCString((CFStringRef)key, name, sizeof(name), kCFStringEncodingUTF8);
+	}
+	if (dsibl_bs_said < 40) {
+		dsibl_bs_said++;
+		say("hakios: brightness: %s %s = %s\n", which ? "BrightnessSystem" : "BrightnessSystemClient", name,
+		    value != NULL ? utf8(((id (*)(id, SEL))objc_msgSend)(value, sel_registerName("description"))) : "(nil)");
+	}
+	if (strcmp(name, "DisplayBrightness") == 0) {
+		bool found;
+		double level = dsibl_bs_number((CFTypeRef)value, &found);
+
+		if (found) {
+			int raw;
+
+			level = level < 0 ? 0 : level > 1 ? 1 : level;
+			dsibl_bs_level = level;
+			raw = (int)(1023.0 * pow(level, 2.2) + 0.5);
+			raw = raw < 4 ? 4 : raw;
+			if ((unsigned)raw != dsibl_bs_last) {
+				if (sysctlbyname("kern.hakios.brightness", NULL, NULL, &raw, sizeof(raw)) == 0) {
+					dsibl_bs_last = (unsigned)raw;
+				} else if (dsibl_bs_last == 0xffffffffu) {
+					say("hakios: brightness: the kernel takes none (kern.hakios.brightness: %s)\n", strerror(errno));
+					dsibl_bs_last = 0xfffffffeu;
+				}
+			}
+		}
+	}
+	((void (*)(id, SEL, id, id))orig_dsibl_bs_set[which])(self, selector, value, key);
+}
+
+static void
+dsibl_bs_set_client(id self, SEL selector, id value, id key)
+{
+	dsibl_bs_set_property(self, selector, value, key, 0);
+}
+
+static void
+dsibl_bs_set_system(id self, SEL selector, id value, id key)
+{
+	dsibl_bs_set_property(self, selector, value, key, 1);
+}
+
+static id
+dsibl_bs_copy_property(id self, SEL selector, id key, unsigned which)
+{
+	id answer = ((id (*)(id, SEL, id))orig_dsibl_bs_copy[which])(self, selector, key);
+	char name[64] = { 0 };
+
+	if (key != NULL && CFGetTypeID((CFTypeRef)key) == CFStringGetTypeID()) {
+		CFStringGetCString((CFStringRef)key, name, sizeof(name), kCFStringEncodingUTF8);
+	}
+	if (dsibl_bs_got_said < 30) {
+		dsibl_bs_got_said++;
+		say("hakios: brightness: %s gives %s = %s\n", which ? "BrightnessSystem" : "BrightnessSystemClient", name,
+		    answer != NULL ? utf8(((id (*)(id, SEL))objc_msgSend)(answer, sel_registerName("description"))) : "(nil)");
+	}
+	if (strcmp(name, "CBBrightnessControlAvailable") == 0 && answer == NULL) {
+		return (id)CFRetain(kCFBooleanTrue);
+	}
+	if (dsibl_bs_level >= 0 && strcmp(name, "DisplayBrightness") == 0 && answer != NULL) {
+		id number = ((id (*)(id, SEL, double))objc_msgSend)((id)objc_getClass("NSNumber"), sel_registerName("numberWithDouble:"),
+		    dsibl_bs_level);
+
+		if (CFGetTypeID((CFTypeRef)answer) == CFNumberGetTypeID()) {
+			((void (*)(id, SEL))objc_msgSend)(answer, sel_registerName("release"));
+			answer = ((id (*)(id, SEL))objc_msgSend)(number, sel_registerName("retain"));
+		} else if (CFGetTypeID((CFTypeRef)answer) == CFDictionaryGetTypeID()) {
+			id copy = ((id (*)(id, SEL))objc_msgSend)(answer, sel_registerName("mutableCopy"));
+
+			((void (*)(id, SEL, id, id))objc_msgSend)(copy, sel_registerName("setObject:forKey:"), number,
+			    (id)CFSTR("Brightness"));
+			((void (*)(id, SEL))objc_msgSend)(answer, sel_registerName("release"));
+			answer = copy;
+		}
+	}
+	return answer;
+}
+
+static id
+dsibl_bs_copy_client(id self, SEL selector, id key)
+{
+	return dsibl_bs_copy_property(self, selector, key, 0);
+}
+
+static id
+dsibl_bs_copy_system(id self, SEL selector, id key)
+{
+	return dsibl_bs_copy_property(self, selector, key, 1);
+}
+
+static void
+dsibl_brightness_bridge(void)
+{
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+		static const char *const classes[2] = { "BrightnessSystemClient", "BrightnessSystem" };
+		static const IMP ours[2] = { (IMP)dsibl_bs_set_client, (IMP)dsibl_bs_set_system };
+		static const IMP ours_get[2] = { (IMP)dsibl_bs_copy_client, (IMP)dsibl_bs_copy_system };
+		bool done[2] = { false, false };
+
+		for (int tries = 0; tries < 60 && !(done[0] && done[1]); tries++) {
+			for (unsigned i = 0; i < 2; i++) {
+				Class cls = done[i] ? NULL : objc_getClass(classes[i]);
+				Method method = cls ? class_getInstanceMethod(cls, sel_registerName("setProperty:forKey:")) : NULL;
+
+				if (method != NULL) {
+					Method getter = class_getInstanceMethod(cls, sel_registerName("copyPropertyForKey:"));
+
+					orig_dsibl_bs_set[i] = method_setImplementation(method, ours[i]);
+					if (getter != NULL) {
+						orig_dsibl_bs_copy[i] = method_setImplementation(getter, ours_get[i]);
+					}
+					done[i] = true;
+					say("hakios: brightness: -[%s setProperty:forKey:] caught%s\n", classes[i],
+					    getter != NULL ? ", and -copyPropertyForKey:" : "");
+				}
+			}
+			usleep(500000);
+		}
+		if (!done[0] && !done[1]) {
+			say("hakios: brightness: no brightness system found\n");
+		}
+	});
+}
+
 __attribute__((constructor))
 static void
 hakios_init(void)
@@ -1228,6 +1595,11 @@ hakios_init(void)
 		 * survive; not tried again since, and until it is, the five seconds stay.)
 		 */
 		input_start();
+		if (strstr(arguments, "dsibl=1") != NULL) {
+			dsibl_brightness_bridge();
+		} else if (strstr(arguments, "fb_dcs=2") != NULL) {
+			brightness_bridge_start();
+		}
 	} else if (strncmp(name, "containermanagerd", 17) == 0) {
 		container_manager_fixes();
 	}

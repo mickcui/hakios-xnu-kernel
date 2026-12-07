@@ -113,6 +113,15 @@ out/ios/libhakios-metal.a: $(CORE) src/fake_gpu.cpp src/iokit_transport.cpp $(wi
 		$(IOS_CXX) $(IOS_CXXFLAGS) -I../../../include -c ../../../$$f || exit 1; done
 	rm -f $@ && $(IOS_AR) $@ out/ios/obj/*.o
 
+# the probe over fixtures compiled for another chip (tools/a630-fixtures.sh writes them, and the copy of probe.cpp that
+# includes them, under out/fixtures-a630): the same library, the same flags, and FIXTURE_CHIP for the probe to refuse
+# any other GPU
+FIXTURE_CHIP ?= 0x06030001
+out/ios-a630/hakios-metal-probe: out/fixtures-a630/tools/probe.cpp out/ios/libhakios-metal.a $(wildcard out/fixtures-a630/tests/fixtures/*.hpp)
+	@mkdir -p $(dir $@)
+	$(IOS_CXX) $(IOS_CXXFLAGS) -DHAKIOS_PROBE_FIXTURE_CHIP=$(FIXTURE_CHIP) -Iinclude -o $@ out/fixtures-a630/tools/probe.cpp out/ios/libhakios-metal.a \
+		$(IOS_LIBS) -framework IOKit -framework CoreFoundation -framework IOSurface
+
 # (and the front end's archive, as the host tests: a probe linked before the front end changed tests the old one)
 out/ios/hakios-metal-probe: tools/probe.cpp out/ios/libhakios-metal.a $(wildcard tests/fixtures/*.hpp) \
 		$(if $(strip $(MESA)),$(IOS_MESA_BUILD)/src/compiler/air/libair.a)

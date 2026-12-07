@@ -48,7 +48,7 @@ FLASHY = re.compile(r"fastboot\s+(flash|erase|format|flashing|oem\s+unlock|oem\s
                     r"\badb\s+(shell\s+)?(su\s+-c\s+)?['\"]?(flash_image|erase_image|blkdiscard)")
 # ... and in C: the loader's write to a block device, and the kernel's UFS driver's. Both are limited in code to
 # the partitions named in the `flash` lines of tools/provenance.allow, and both are declared there.
-FLASHY_C = re.compile(r"\bwrite_blocks\s*\(|\bBLOCK_OP_WRITE\b")
+FLASHY_C = re.compile(r"\b(?:write_blocks|ufshc_write_blocks)\s*\(|\bBLOCK_OP_WRITE\b")
 C_WRITERS = re.compile(r"^(xnuloader/[^/]+|drivers/storage/hakios\.ufs[^/]*)\.c$")
 SCRIPT_DIRS = ("tools/", "devices/", "qemu/", "sysimage/", "xnuloader/", "userland/build.sh")
 SCRIPT_FILES = ("xl", "Makefile", "xnu-build.sh")

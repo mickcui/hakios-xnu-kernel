@@ -15,6 +15,7 @@
  * commands.
  */
 #include "mini.h"
+#include "hakios.cache_migrate.h"
 
 #define PATTERN_SIZE    300000
 #define RB_HALT         0x08
@@ -901,6 +902,33 @@ empty_tree(const char *path, int depth)
 	close(fd);
 }
 
+static int
+iter_dir_entries(const char *dir_path, hakios_dir_cb_fn cb, void *ctx)
+{
+	char buf[4096];
+	off_t position = 0;
+	ssize_t n;
+	int fd = open(dir_path, O_RDONLY | O_DIRECTORY, 0);
+
+	if (fd < 0) {
+		return -1;
+	}
+	while ((n = getdirentries(fd, buf, sizeof(buf), &position)) > 0) {
+		for (ssize_t at = 0; at < n;) {
+			struct dirent *de = (struct dirent *)(void *)(buf + at);
+			if (de->d_reclen == 0) {
+				break;
+			}
+			if (strcmp(de->d_name, ".") != 0 && strcmp(de->d_name, "..") != 0) {
+				cb(de->d_name, ctx);
+			}
+			at += de->d_reclen;
+		}
+	}
+	close(fd);
+	return 0;
+}
+
 static void
 mount_writable(void)
 {
@@ -919,6 +947,9 @@ mount_writable(void)
 		for (unsigned i = 0; i < sizeof(own) / sizeof(own[0]); i++) {
 			empty_tree(own[i], 0);
 		}
+		hakios_migrate_sys_caches("/private/var", "/System/Library/CoreServices/SystemVersion.plist",
+		                          "/Applications", boot_arg("hakios_kver"),
+		                          empty_tree, iter_dir_entries, NULL);
 		ok = 1;
 		check(ok, "mount the data volume on /private/var");
 	} else {

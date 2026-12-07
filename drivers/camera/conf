@@ -7,6 +7,16 @@ driver CAMERA
 	help    the cameras (cam=N): the sensors on the CCI bus and the ISP's interface. The sensors, their tables
 	help    (fw-camera/) and the pins are the POCO X5 Pro's
 
+driver CAMERA845
+	file    bsd/dev/hakios.camera845.c
+	default n
+	help    OnePlus 6T cameras (cam=N): IMX519 (AF SA3103/LC898217XC + OIS BU24218) and front IMX371
+
 driver TORCH
 	file    bsd/dev/hakios.torch.c
 	help    the flashlight: the flash LED module of the PM8350C (torch=1); it stays off while the battery is too warm
+
+driver TORCH8998
+	file    bsd/dev/hakios.torch8998.c
+	default n
+	help    OnePlus 6T PMI8998 flash LED (torch=1..3, 100 mA, 30 s limit)
