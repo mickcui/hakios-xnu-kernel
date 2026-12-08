@@ -2,7 +2,7 @@
 
 Made by `tools/boot-args.py --markdown`; CI fails if it is out of date with the source (`tools/boot-args.py --check`).
 
-Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **409 arguments**: 336 read by the kernel, 15 by the loader, 72 by user space (one is read in more than one place).
+Every argument that the kernel, the loader or user space of this port reads, and which file reads it. **447 arguments**: 375 read by the kernel, 15 by the loader, 72 by user space (one is read in more than one place).
 
 This is a catalogue of what exists and who reads it, not a manual. What an argument means is in the head of the file that reads it. The stable switches have a symbol in the configuration (`tools/hakios-config.py help SYMBOL`, `docs/configs.md`); the rest are the knobs of bring-up (a driver's steps, pauses, traces, test modes) and can change with the driver. Any of them can be given in a configuration with `CONFIG_BOOTARGS="name=value ..."`, which checks that each name is in this list. What the arguments of the two Metal paths do: [Metal on the Adreno](reference/metal.md#boot-arguments).
 
@@ -136,7 +136,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `wifi_loud` | K | `hakios.wifi.c` | `CONFIG_WIFI_LOUD` |  |
 | `wifi_lx` | K | `hakios.wifi.c`, `lx_bus.c` | `CONFIG_WIFI_LX` | implied by wifi=1 (as 2) |
 | `wifi_lx_step` | K | `lx_base.c` | `CONFIG_WIFI_LX_STEP` |  |
-| `wifi_mac` | K | `hakios.wifi.c` | `CONFIG_WIFI_MAC` |  |
+| `wifi_mac` | K | `hakios.bt3990.c`, `hakios.wifi.c` | `CONFIG_WIFI_MAC` |  |
 | `wifi_mission` | K | `hakios.wlfw.c` | `CONFIG_WIFI_MISSION` |  |
 | `wifi_new` | K | `hakios.wifi.c` | `CONFIG_WIFI_NEW` |  |
 | `wifi_pause` | K | `hakios.wifi.c` | `CONFIG_WIFI_PAUSE` |  |
@@ -199,7 +199,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `modem_step` | K | `hakios.mpss.c` | `CONFIG_MODEM_STEP` |  |
 | `modem_wait` | K | `hakios.mpss.c` | `CONFIG_MODEM_WAIT` |  |
 | `modem_wda_off` | K | `hakios.mpss.c` | `CONFIG_MODEM_WDA_OFF` |  |
-| `soc_cmd_db` | K | `hakios.mpss.c` | `CONFIG_SOC_CMD_DB` |  |
+| `soc_cmd_db` | K | `hakios.mpss.c`, `hakios.rmi4.c` | `CONFIG_SOC_CMD_DB` |  |
 | `soc_gsi_base` | K | `hakios.ipa.c` | `CONFIG_SOC_GSI_BASE` |  |
 | `soc_imem` | K | `hakios.mpss.c` | `CONFIG_SOC_IMEM` |  |
 | `soc_ipa_base` | K | `hakios.ipa.c` | `CONFIG_SOC_IPA_BASE` |  |
@@ -260,19 +260,19 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
-| `cam` | KL | `hakios.camera.c`, `hakios.camera_imx371_hw.c`, `hakios.camera_imx371_xnu.c`, `hakios.camera_sdm845.c`, `loader.c` | `CONFIG_CAM` |  |
-| `cam_after` | K | `hakios.camera.c`, `hakios.camera_imx371_hw.c`, `hakios.camera_sdm845.c` | `CONFIG_CAM_AFTER` |  |
-| `cam_fake` | K | `hakios.camera.c`, `hakios.camera_imx371_hw.c`, `hakios.camera_imx371_xnu.c`, `hakios.camera_sdm845.c` | `CONFIG_CAM_FAKE` |  |
-| `cam_fake_fps` | K | `hakios.camera.c` | `CONFIG_CAM_FAKE_FPS` |  |
-| `cam_frames` | K | `hakios.camera.c` | `CONFIG_CAM_FRAMES` |  |
-| `cam_gain` | K | `hakios.camera.c` | `CONFIG_CAM_GAIN` |  |
-| `cam_keep_mb` | K | `hakios.camera.c`, `hakios.camera_imx371_hw.c` | `CONFIG_CAM_KEEP_MB` |  |
-| `cam_mode` | K | `hakios.camera.c` | `CONFIG_CAM_MODE` |  |
-| `cam_pattern` | K | `hakios.camera.c` | `CONFIG_CAM_PATTERN` |  |
-| `cam_sensor` | K | `hakios.camera.c`, `hakios.camera_imx371_hw.c` | `CONFIG_CAM_SENSOR` |  |
-| `cam_settle` | K | `hakios.camera.c` | `CONFIG_CAM_SETTLE` |  |
-| `cam_shutter` | K | `hakios.camera.c` | `CONFIG_CAM_SHUTTER` |  |
-| `cam_vblank` | K | `hakios.camera.c` | `CONFIG_CAM_VBLANK` |  |
+| `cam` | KL | `hakios.camera.c`, `hakios.camera845.c`, `hakios.camera_imx371_hw.c`, `hakios.camera_imx371_xnu.c`, `hakios.camera_sdm845.c`, `loader.c` | `CONFIG_CAM` |  |
+| `cam_after` | K | `hakios.camera.c`, `hakios.camera845.c`, `hakios.camera_imx371_hw.c`, `hakios.camera_sdm845.c` | `CONFIG_CAM_AFTER` |  |
+| `cam_fake` | K | `hakios.camera.c`, `hakios.camera845.c`, `hakios.camera_imx371_hw.c`, `hakios.camera_imx371_xnu.c`, `hakios.camera_sdm845.c` | `CONFIG_CAM_FAKE` |  |
+| `cam_fake_fps` | K | `hakios.camera.c`, `hakios.camera845.c` | `CONFIG_CAM_FAKE_FPS` |  |
+| `cam_frames` | K | `hakios.camera.c`, `hakios.camera845.c` | `CONFIG_CAM_FRAMES` |  |
+| `cam_gain` | K | `hakios.camera.c`, `hakios.camera845.c` | `CONFIG_CAM_GAIN` |  |
+| `cam_keep_mb` | K | `hakios.camera.c`, `hakios.camera845.c`, `hakios.camera_imx371_hw.c` | `CONFIG_CAM_KEEP_MB` |  |
+| `cam_mode` | K | `hakios.camera.c`, `hakios.camera845.c` | `CONFIG_CAM_MODE` |  |
+| `cam_pattern` | K | `hakios.camera.c`, `hakios.camera845.c` | `CONFIG_CAM_PATTERN` |  |
+| `cam_sensor` | K | `hakios.camera.c`, `hakios.camera845.c`, `hakios.camera_imx371_hw.c` | `CONFIG_CAM_SENSOR` |  |
+| `cam_settle` | K | `hakios.camera.c`, `hakios.camera845.c` | `CONFIG_CAM_SETTLE` |  |
+| `cam_shutter` | K | `hakios.camera.c`, `hakios.camera845.c` | `CONFIG_CAM_SHUTTER` |  |
+| `cam_vblank` | K | `hakios.camera.c`, `hakios.camera845.c` | `CONFIG_CAM_VBLANK` |  |
 
 ## Touch and buttons (13)
 
@@ -296,7 +296,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
-| `bt` | K | `hakios.bt.c`, `hakios.bt_fajita.c` | `CONFIG_BT` |  |
+| `bt` | K | `hakios.bt.c`, `hakios.bt3990.c`, `hakios.bt_fajita.c` | `CONFIG_BT` |  |
 | `bt_again` | K | `hakios.bt.c`, `hakios.bt_fajita.c` | `CONFIG_BT_AGAIN` |  |
 
 ## Storage and APFS (46)
@@ -363,11 +363,11 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
 | `flash_fajita` | K | `hakios.fajita_torch.c` | `CONFIG_FLASH_FAJITA` |  |
-| `haptic` | K | `hakios.haptic.c`, `hakios.haptic_pmi8998.c` | `CONFIG_HAPTIC` |  |
+| `haptic` | K | `hakios.haptic.c`, `hakios.haptic8998.c`, `hakios.haptic_pmi8998.c` | `CONFIG_HAPTIC` |  |
 | `haptic_effect` | K | `hakios.haptic.c` | `CONFIG_HAPTIC_EFFECT` |  |
-| `torch` | KL | `hakios.fajita_torch.c`, `hakios.torch.c`, `loader.c` | `CONFIG_TORCH` |  |
-| `torch_max_s` | K | `hakios.torch.c` | `CONFIG_TORCH_MAX_S` |  |
-| `torch_secs` | K | `hakios.torch.c` | `CONFIG_TORCH_SECS` |  |
+| `torch` | KL | `hakios.fajita_torch.c`, `hakios.torch.c`, `hakios.torch8998.c`, `loader.c` | `CONFIG_TORCH` |  |
+| `torch_max_s` | K | `hakios.torch.c`, `hakios.torch8998.c` | `CONFIG_TORCH_MAX_S` |  |
+| `torch_secs` | K | `hakios.torch.c`, `hakios.torch8998.c` | `CONFIG_TORCH_SECS` |  |
 
 ## Chip, thermal and PMIC (10)
 
@@ -395,7 +395,7 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `cpuload` | K | `hakios.cpufreq.c` | `CONFIG_CPULOAD` |  |
 | `ddr_rest` | K | `hakios.cpufreq.c` | `CONFIG_DDR_REST` |  |
 | `ddr_vote` | K | `hakios.cpufreq.c` | `CONFIG_DDR_VOTE` |  |
-| `epoch` | K | `GenericARMPE.cpp`, `hakios.health_diag.c` |  | xl (the host's clock) |
+| `epoch` | K | `GenericARMPE.cpp`, `hakios.adsp845.c`, `hakios.health_diag.c` |  | xl (the host's clock) |
 | `hv_wdt_pet` | K | `loader_return.c` |  | the loader, when it has armed the watchdog (the runner also passes it) |
 | `loader_return_after` | KL | `hakios.health_diag.c`, `loader.c`, `loader_return.c` |  | xl (XL_SECS) |
 | `machine_name` | K | `GenericARMPE.cpp` | `CONFIG_MACHINE_NAME` |  |
@@ -434,26 +434,55 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `ufs` | L | `loader.c` | `CONFIG_UFS` |  |
 | `ufs_probe` | L | `loader.c` | `CONFIG_UFS_PROBE` |  |
 
-## User space (58)
+## User space (96)
 
 | Argument | Layer | Read by | Configuration | Set by |
 |---|---|---|---|---|
+| `adsp8` | K | `hakios.adsp845.c` | `CONFIG_ADSP8` |  |
+| `adsp8_again` | K | `hakios.adsp845.c` | `CONFIG_ADSP8_AGAIN` |  |
+| `adsp8_apr` | K | `hakios.adsp845.c` | `CONFIG_ADSP8_APR` |  |
+| `adsp8_bb` | K | `hakios.adsp845.c` | `CONFIG_ADSP8_BB` |  |
+| `adsp8_cx` | K | `hakios.adsp845.c` | `CONFIG_ADSP8_CX` |  |
+| `adsp8_keep` | K | `hakios.adsp845.c` | `CONFIG_ADSP8_KEEP` |  |
+| `adsp8_listen` | K | `hakios.adsp845.c` | `CONFIG_ADSP8_LISTEN` |  |
+| `adsp8_mic` | K | `hakios.adsp845.c` | `CONFIG_ADSP8_MIC` |  |
+| `adsp8_pause` | K | `hakios.adsp845.c` | `CONFIG_ADSP8_PAUSE` |  |
+| `adsp8_se4` | K | `hakios.adsp845.c` | `CONFIG_ADSP8_SE4` |  |
+| `adsp8_wait` | K | `hakios.adsp845.c` | `CONFIG_ADSP8_WAIT` |  |
 | `autounlock` | U | `inject_sb.c` | `CONFIG_AUTOUNLOCK` |  |
+| `bt_after` | K | `hakios.bt3990.c` | `CONFIG_BT_AFTER` |  |
+| `bt_allcmds` | K | `hakios.bthci.c` | `CONFIG_BT_ALLCMDS` |  |
+| `bt_baud` | K | `hakios.bt3990.c` | `CONFIG_BT_BAUD` |  |
+| `bt_extadv` | K | `hakios.bthci.c` | `CONFIG_BT_EXTADV` |  |
+| `bt_mac` | K | `hakios.bt3990.c` | `CONFIG_BT_MAC` |  |
+| `bt_said` | K | `hakios.bthci.c` | `CONFIG_BT_SAID` |  |
 | `ca_metallib` | U | `inject.c` | `CONFIG_CA_METALLIB` |  |
 | `ca_prof` | U | `HakiosMetalCA.m` | `CONFIG_CA_PROF` |  |
 | `ca_vbl` | U | `inject.c` | `CONFIG_CA_VBL` |  |
 | `caenv` | U | `inject.c`, `inject_sb.c` | `CONFIG_CAENV` |  |
 | `cam_baseline` | K | `hakios.camera_imx371_hw.c` | `CONFIG_CAM_BASELINE` |  |
+| `cam_eeprom` | K | `hakios.camera845.c` | `CONFIG_CAM_EEPROM` |  |
+| `cam_full` | K | `hakios.camera845.c` | `CONFIG_CAM_FULL` |  |
 | `cam_isolated` | K | `hakios.camera_imx371_hw.c` | `CONFIG_CAM_ISOLATED` |  |
+| `cam_ois` | K | `hakios.camera845.c` | `CONFIG_CAM_OIS` |  |
 | `cam_power` | K | `hakios.camera_imx371_hw.c`, `hakios.camera_imx371_xnu.c` | `CONFIG_CAM_POWER` |  |
 | `cam_raw` | K | `hakios.camera_imx371_hw.c`, `hakios.camera_imx371_xnu.c` | `CONFIG_CAM_RAW` |  |
 | `cc_fade` | U | `inject_sb.c` | `CONFIG_CC_FADE` |  |
-| `dsibl` | U | `inject.c` | `CONFIG_DSIBL` |  |
+| `dsibl` | KU | `hakios.dsibl.c`, `inject.c` | `CONFIG_DSIBL` |  |
+| `dsibl_test` | K | `hakios.dsibl.c` | `CONFIG_DSIBL_TEST` |  |
+| `fg8998` | K | `hakios.fg8998.c` | `CONFIG_FG8998` |  |
+| `fg_charge` | K | `hakios.fg8998.c` | `CONFIG_FG_CHARGE` |  |
+| `fg_charge_ma` | K | `hakios.fg8998.c` | `CONFIG_FG_CHARGE_MA` |  |
+| `fg_charger_look` | K | `hakios.fg8998.c` | `CONFIG_FG_CHARGER_LOOK` |  |
+| `fg_input_ma` | K | `hakios.fg8998.c` | `CONFIG_FG_INPUT_MA` |  |
 | `gl` | U | `inject.c`, `inject_sb.c` | `CONFIG_GL` |  |
 | `glcompile` | U | `inject.c` | `CONFIG_GLCOMPILE` |  |
 | `glno` | U | `inject.c` | `CONFIG_GLNO` |  |
 | `glsb3` | U | `inject.c` | `CONFIG_GLSB3` |  |
 | `glyes` | U | `inject.c` | `CONFIG_GLYES` |  |
+| `haptic_ms` | K | `hakios.haptic8998.c` | `CONFIG_HAPTIC_MS` |  |
+| `haptic_strength` | K | `hakios.haptic8998.c` | `CONFIG_HAPTIC_STRENGTH` |  |
+| `hid_resource` | K | `hakios.hidres.c` | `CONFIG_HID_RESOURCE` |  |
 | `m2v_utrace` | U | `HakiosMetalCA.m` | `CONFIG_M2V_UTRACE` |  |
 | `metal_all` | U | `HakiosMetalCA.m` | `CONFIG_METAL_ALL` |  |
 | `metal_defer` | U | `HakiosMetalCA.m` | `CONFIG_METAL_DEFER` |  |
@@ -483,9 +512,18 @@ Layers: **K** the kernel, **L** the loader, **U** user space (through `sysctl ke
 | `mi8rp_wlan` | K | `hakios.wcn3990.c` | `CONFIG_MI8RP_WLAN` |  |
 | `mi8rp_wlfw` | K | `hakios.wcn3990.c` | `CONFIG_MI8RP_WLFW` |  |
 | `mi8rp_wsmmu` | K | `hakios.wcn3990.c` | `CONFIG_MI8RP_WSMMU` |  |
+| `rmi4` | K | `hakios.rmi4.c` | `CONFIG_RMI4` |  |
+| `rmi4_charger` | K | `hakios.rmi4.c` | `CONFIG_RMI4_CHARGER` |  |
+| `rmi4_hz` | K | `hakios.rmi4.c` | `CONFIG_RMI4_HZ` |  |
+| `rmi4_khz` | K | `hakios.rmi4.c` | `CONFIG_RMI4_KHZ` |  |
+| `rmi4_peek` | K | `hakios.rmi4.c` | `CONFIG_RMI4_PEEK` |  |
+| `rmi4_steps` | K | `hakios.rmi4.c` | `CONFIG_RMI4_STEPS` |  |
+| `rmi4_x` | K | `hakios.rmi4.c` | `CONFIG_RMI4_X` |  |
+| `rmi4_y` | K | `hakios.rmi4.c` | `CONFIG_RMI4_Y` |  |
 | `root_apfs` | U | `init.c` | `CONFIG_ROOT_APFS` |  |
 | `rpmh_shared` | K | `hakios.platform.c` | `CONFIG_RPMH_SHARED` |  |
 | `sb_delay` | U | `inject_sb.c` |  | xl (XL_SB_DELAY) |
+| `soc_rsc` | K | `hakios.rmi4.c` | `CONFIG_SOC_RSC` |  |
 | `switcher_wallpaper` | U | `inject_sb.c` | `CONFIG_SWITCHER_WALLPAPER` |  |
 | `tu_debug` | U | `HakiosMetalCA.m` | `CONFIG_TU_DEBUG` |  |
 | `ui_lite` | U | `inject_sb.c` | `CONFIG_UI_LITE` |  |

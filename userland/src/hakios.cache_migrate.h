@@ -343,6 +343,7 @@ hakios_migrate_sys_caches(const char *var_root, const char *plist_path,
 		"mobile/Library/Caches/com.apple.IconsCache",
 		"mobile/Library/Caches/com.apple.SpringBoard.sharedimagecache",
 		"containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache",
+		"containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches",
 		"mobile/Library/SpringBoard/IconState.plist",
 		"mobile/Library/SpringBoard/DesiredIconState.plist",
 		"mobile/Library/FrontBoard/applicationState.db",
@@ -350,6 +351,14 @@ hakios_migrate_sys_caches(const char *var_root, const char *plist_path,
 		"mobile/Library/FrontBoard/applicationState.db-wal",
 		"installd/Library/MobileInstallation/LaunchServicesOperations",
 		"installd/Library/Caches",
+		"mobile/Library/Application Support/PRBPosterExtensionDataStore",
+		"mobile/Library/Caches/com.apple.PosterBoard",
+		"mobile/Library/Caches/com.apple.PaperBoard",
+		"mobile/Library/Preferences/com.apple.PosterBoard.plist",
+		"mobile/Library/SpringBoard/LockBackground.cpbitmap",
+		"mobile/Library/SpringBoard/HomeBackground.cpbitmap",
+		"mobile/Library/SpringBoard/LockBackgroundThumbnail.jpg",
+		"mobile/Library/SpringBoard/HomeBackgroundThumbnail.jpg",
 	};
 	static const char *const container_roots[] = {
 		"containers/Data/System",
@@ -378,7 +387,7 @@ hakios_migrate_sys_caches(const char *var_root, const char *plist_path,
 			hkcm_append_u32_hex(cur_ver, sizeof(cur_ver), digest);
 		}
 	}
-	hkcm_append_str(cur_ver, sizeof(cur_ver), "-m2");
+	hkcm_append_str(cur_ver, sizeof(cur_ver), "-m4");
 	if (!hkcm_join(marker_path, sizeof(marker_path), var_root, ".hakios_sys_ver")) {
 		return 0;
 	}

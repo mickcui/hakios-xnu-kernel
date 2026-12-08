@@ -1602,5 +1602,12 @@ hakios_init(void)
 		}
 	} else if (strncmp(name, "containermanagerd", 17) == 0) {
 		container_manager_fixes();
+	} else if (strcmp(name, "PosterBoard") == 0) {
+		char arguments[1024];
+		size_t size = sizeof(arguments);
+		if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0 &&
+		    (strstr(arguments, "metal_watch=1") != NULL || strstr(arguments, "ca_metallib=") != NULL)) {
+			watch_metallib_lookups(arguments);
+		}
 	}
 }

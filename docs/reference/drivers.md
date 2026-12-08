@@ -26,7 +26,7 @@ Every driver the kernel can be built with. `CONFIG_HAKIOS_<NAME>=y` in a defconf
 | Driver | Files | Requires | Boot arguments | fajita | qemu | redwood | |
 |---|---|---|---|---|---|---|
 | **`HAKIOS_ADSP`**<br>the audio DSP started and linked (adsp=1, adsp_step=N); the battery's state comes through it too. Needs the DSP's firmware from the phone (fw-audio/) | `hakios.adsp.c` |  | `adsp=`, `adsp_again=`, `adsp_apr_wait=`, `adsp_keep=`, `adsp_listen=`, `adsp_new=`, `adsp_pause=`, `adsp_return=` and 3 more |  |  | built | |
-| **`HAKIOS_ADSP845`**<br>OnePlus 6T SDM845 ADSP + APR/AFE/ADM/ASM + QUAT_MI2S TFA9894 speaker (-20 dBFS cap) + WCD9340/SLIMbus mic (adsp8=N) | `hakios.adsp845.c` |  |  |  |  |  | |
+| **`HAKIOS_ADSP845`**<br>OnePlus 6T SDM845 ADSP + APR/AFE/ADM/ASM + QUAT_MI2S TFA9894 speaker (-20 dBFS cap) + WCD9340/SLIMbus mic (adsp8=N) | `hakios.adsp845.c` |  | `adsp8=`, `adsp8_again=`, `adsp8_apr=`, `adsp8_bb=`, `adsp8_cx=`, `adsp8_keep=`, `adsp8_listen=`, `adsp8_mic=` and 4 more |  |  |  | |
 | **`HAKIOS_SPEAKER`**<br>the two speaker amplifiers on I2C, and their watch of temperature and battery | `hakios.speaker.c` |  | `speaker_probe=` |  |  | built | |
 | **`HAKIOS_SOUND`**<br>the speakers playing (sound=N): what the DSP's services are told, the feeder, and the speakers' guard that limits what the amplifiers get | `hakios.sound.c`<br>`hakios.guard.c` | `HAKIOS_ADSP`, `HAKIOS_SPEAKER` | `sound=`, `sound_below=`, `sound_gain=`, `sound_guard_as=`, `sound_pause=`, `sound_secs=` |  |  | built | |
 | **`HAKIOS_MIC`**<br>the microphones, through the audio DSP (mic=N) | `hakios.mic.c` | `HAKIOS_ADSP`, `HAKIOS_SOUND` | `mic=`, `mic_adc=`, `mic_input=`, `mic_main=`, `mic_secs=`, `mic_tap=`, `mic_test=` |  |  | built | |
@@ -37,16 +37,16 @@ Every driver the kernel can be built with. `CONFIG_HAKIOS_<NAME>=y` in a defconf
 | Driver | Files | Requires | Boot arguments | fajita | qemu | redwood | |
 |---|---|---|---|---|---|---|
 | **`HAKIOS_BT`**<br>the Bluetooth half of the WCN6750: step one, a read-only look at its three pins (bt=1) | `hakios.bt.c` |  | `bt=`, `bt_again=` |  |  | built | |
-| **`HAKIOS_BT3990`**<br>OnePlus 6T WCN3990 Bluetooth on UART6 + Skywalk/HCI bridge for bluetoothd (bt=N) | `hakios.bt3990.c`<br>`hakios.bthci.c`<br>`hakios.btsk.c`<br>`hakios.bluetooth.cpp` |  |  |  |  |  | |
+| **`HAKIOS_BT3990`**<br>OnePlus 6T WCN3990 Bluetooth on UART6 + Skywalk/HCI bridge for bluetoothd (bt=N) | `hakios.bt3990.c`<br>`hakios.bthci.c`<br>`hakios.btsk.c`<br>`hakios.bluetooth.cpp` |  | `bt=`, `bt_after=`, `bt_allcmds=`, `bt_baud=`, `bt_extadv=`, `bt_mac=`, `bt_said=`, `wifi_mac=` |  |  |  | |
 
 ## camera
 
 | Driver | Files | Requires | Boot arguments | fajita | qemu | redwood | |
 |---|---|---|---|---|---|---|
 | **`HAKIOS_CAMERA`**<br>the cameras (cam=N): the sensors on the CCI bus and the ISP's interface. The sensors, their tables (fw-camera/) and the pins are the POCO X5 Pro's | `hakios.camera.c` |  | `cam_after=`, `cam_fake=`, `cam_fake_fps=`, `cam_frames=`, `cam_gain=`, `cam_keep_mb=`, `cam_mode=`, `cam_pattern=` and 4 more |  |  | built | |
-| **`HAKIOS_CAMERA845`**<br>OnePlus 6T cameras (cam=N): IMX519 (AF SA3103/LC898217XC + OIS BU24218) and front IMX371 | `hakios.camera845.c` |  |  |  |  |  | |
+| **`HAKIOS_CAMERA845`**<br>OnePlus 6T cameras (cam=N): IMX519 (AF SA3103/LC898217XC + OIS BU24218) and front IMX371 | `hakios.camera845.c` |  | `cam_after=`, `cam_eeprom=`, `cam_fake=`, `cam_fake_fps=`, `cam_frames=`, `cam_full=`, `cam_gain=`, `cam_keep_mb=` and 7 more |  |  |  | |
 | **`HAKIOS_TORCH`**<br>the flashlight: the flash LED module of the PM8350C (torch=1); it stays off while the battery is too warm | `hakios.torch.c` |  | `torch_max_s=`, `torch_secs=` |  |  | built | |
-| **`HAKIOS_TORCH8998`**<br>OnePlus 6T PMI8998 flash LED (torch=1..3, 100 mA, 30 s limit) | `hakios.torch8998.c` |  |  |  |  |  | |
+| **`HAKIOS_TORCH8998`**<br>OnePlus 6T PMI8998 flash LED (torch=1..3, 100 mA, 30 s limit) | `hakios.torch8998.c` |  | `torch_max_s=`, `torch_secs=` |  |  |  | |
 
 ## core
 
@@ -59,14 +59,14 @@ Every driver the kernel can be built with. `CONFIG_HAKIOS_<NAME>=y` in a defconf
 | Driver | Files | Requires | Boot arguments | fajita | qemu | redwood | |
 |---|---|---|---|---|---|---|
 | **`HAKIOS_ADRENO`**<br>the Adreno 642L of the SC7280 woken step by step (adreno=N), and HakiosGPU, the IOKit service Mesa, Metal and the window server draw through (gpu=1, adreno_keep=1; docs/reference/metal.md). Needs the GPU's firmware from the phone (fw-gpu/) | `hakios.adreno.c`<br>`hakios.gpu.cpp` |  | `adreno=`, `adreno_blind=`, `adreno_dirty=`, `adreno_fine=`, `adreno_keep=`, `adreno_only=`, `adreno_pause=`, `adreno_return=` and 17 more | built |  | built | |
-| **`HAKIOS_DSIBL`**<br>OnePlus 6T DSI0 command-mode OLED backlight (dsibl=1, Settings + Control Center) | `hakios.dsibl.c` |  |  |  |  |  | |
+| **`HAKIOS_DSIBL`**<br>OnePlus 6T DSI0 command-mode OLED backlight (dsibl=1, Settings + Control Center) | `hakios.dsibl.c` |  | `dsibl_test=` |  |  |  | |
 
 ## haptic
 
 | Driver | Files | Requires | Boot arguments | fajita | qemu | redwood | |
 |---|---|---|---|---|---|---|
 | **`HAKIOS_HAPTIC`**<br>haptic lifecycle and AW86927 LRA (haptic=N), or the selected device backend; fw-haptic/ waveforms are needed only by AW86927, not PMI8998 | `hakios.haptic.c` |  | `haptic=`, `haptic_effect=` |  |  | built | |
-| **`HAKIOS_HAPTIC8998`**<br>PMI8998 vibration motor for OnePlus 6T (fajita, haptic=1..5, /dev/hakios-haptic) | `hakios.haptic8998.c` |  |  |  |  |  | |
+| **`HAKIOS_HAPTIC8998`**<br>PMI8998 vibration motor for OnePlus 6T (fajita, haptic=1..5, /dev/hakios-haptic) | `hakios.haptic8998.c` |  | `haptic=`, `haptic_ms=`, `haptic_strength=` |  |  |  | |
 
 ## input
 
@@ -74,9 +74,9 @@ Every driver the kernel can be built with. `CONFIG_HAKIOS_<NAME>=y` in a defconf
 |---|---|---|---|---|---|---|
 | **`HAKIOS_VIRTIO_INPUT`**<br>QEMU's virtio tablet and keyboard as the touch screen and the buttons (virtio_input=1). QEMU only | `hakios.virtio_input.c` |  | `virtio_input=` | built | built | built | |
 | **`HAKIOS_GOODIX`**<br>the touch screen: a Goodix GT9916 ("Berlin-D") or a FocalTech FT3680 on SPI (touchscreen=1). The bus, pins and supplies are the POCO X5 Pro's; another phone with one of these controllers changes those | `hakios.goodix.c` |  | `touch_flip=`, `touch_poll_us=`, `touch_rate=`, `touch_spi_hz=`, `touchscreen=` | built |  | built | |
-| **`HAKIOS_RMI4`**<br>OnePlus 6T Synaptics RMI4 touch over I2C12 with USB charger anti-noise bit (rmi4=1) | `hakios.rmi4.c` |  |  |  |  |  | |
+| **`HAKIOS_RMI4`**<br>OnePlus 6T Synaptics RMI4 touch over I2C12 with USB charger anti-noise bit (rmi4=1) | `hakios.rmi4.c` |  | `rmi4=`, `rmi4_charger=`, `rmi4_hz=`, `rmi4_khz=`, `rmi4_peek=`, `rmi4_steps=`, `rmi4_x=`, `rmi4_y=` and 2 more |  |  |  | |
 | **`HAKIOS_BUTTONS`**<br>the power and volume keys, read from the PMIC through the SPMI arbiter (buttons=1) | `hakios.buttons.c` |  | `buttons=`, `buttons_steps=`, `press_power=`, `press_power_ms=`, `touchscreen=` | built |  | built | |
-| **`HAKIOS_HIDRESOURCE`**<br>IOHIDResource for BLE keyboards/mice (bluetoothd + /dev/hakios-hid) | `hakios.hidres.c`<br>`hakios.hidresource.cpp` |  |  |  |  |  | |
+| **`HAKIOS_HIDRESOURCE`**<br>IOHIDResource for BLE keyboards/mice (bluetoothd + /dev/hakios-hid) | `hakios.hidres.c`<br>`hakios.hidresource.cpp` |  | `hid_resource=` |  |  |  | |
 
 ## modem
 
@@ -101,7 +101,7 @@ Every driver the kernel can be built with. `CONFIG_HAKIOS_<NAME>=y` in a defconf
 | **`HAKIOS_THERMAL_SDM845`**<br>SDM845 13+8 channel TSENS layout selected at build time; thermal=1 and Kryo 385 identity required | `hakios.thermal_sdm845.c` | `HAKIOS_THERMAL` |  | built |  |  | |
 | **`HAKIOS_PMIC`**<br>the blocks of the power-management chips the SPMI arbiter shows, and the PMIC's clock (pmic=1); read only | `hakios.pmic.c` |  | `pmic=`, `pmic_list=` | built |  | built | |
 | **`HAKIOS_BATTGUARD`**<br>the run handed back to the loader before the battery is flat (battery_stop=<percent>) | `hakios.battguard.c` |  | `battery_stop=`, `battery_stop_poll=` |  |  | built | |
-| **`HAKIOS_FG8998`**<br>OnePlus 6T PMI8998 fuel gauge and USB 1 A charger control with 45 C thermal cutoff (fg8998=0: off) | `hakios.fg8998.c` | `HAKIOS_BATTERY`, `HAKIOS_BUTTONS` |  |  |  |  | |
+| **`HAKIOS_FG8998`**<br>OnePlus 6T PMI8998 fuel gauge and USB 1 A charger control with 45 C thermal cutoff (fg8998=0: off) | `hakios.fg8998.c` | `HAKIOS_BATTERY`, `HAKIOS_BUTTONS` | `fg8998=`, `fg_charge=`, `fg_charge_ma=`, `fg_charger_look=`, `fg_input_ma=` |  |  |  | |
 
 ## storage
 

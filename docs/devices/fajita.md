@@ -16,7 +16,7 @@
 
 | Part | State | |
 |---|---|---|
-| display | works | the panel (1080x2340 at 0x9d400000); SpringBoard renders with Adreno 630 hardware OpenGL ES (Mesa freedreno FD630) at 50 FPS (6-14 ms/frame). Installed r7 (2026-12-06): scrolling flickers on the home screen and cards; both pull-downs stall. Packaged kernel.ver lacks the SDM845 tag required for double buffering. Corrected metadata host-verified only; see docs/fajita-display-diag.md. |
+| display | works | the panel (1080x2340 at 0x9d400000); SpringBoard renders with Adreno 630 hardware OpenGL ES (Mesa freedreno FD630) at 50 FPS (6-14 ms/frame). Installed r7 (2026-12-06): scrolling flickers on the home screen and cards; both pull-downs stall. Packaged kernel.ver lacks the SDM845 tag required for double buffering. Corrected metadata host-verified only; see docs/fajita-display-diag.md. Native wallpaper (2026-12-08): RAM R3/R6/R8/R10 and persistent r17m (fbwidth=0 fbheight=0 fbscale=3, -m4 MobileGestalt+wallpaper cache migration, PosterBoard ca_metallib) verified @3x scaling and lock/home iOS 16 wallpaper on stock system-enriched-r17g.apfs; Add New Wallpaper gallery remains blocked by PosterBoard CALayerHost. See docs/fajita-wallpaper-native.md. |
 | touch | works | Synaptics S3706B RMI4 (F01/F12) on I2C12 (gpio49/50, 0x20), powered by RPMh ldoa28 (3.0 V) and gpio88 (1.8 V), reset gpio99, IRQ gpio125 (500/500 reports, 0 bad) |
 | cpu | works | 7 of 8 cores running XNU (cpus=8 bootcpu=7); OSM cpufreq raises Silver to 1766 MHz and Gold to 2803 MHz, RPMh DDR vote active (28.7 GB/s write) |
 | gpu | works | Adreno 630 (0x5000000, GMU 0x506a000, SMMU 0x5040000, GPUCC 0x5090000, Zap PAS 13 at 0x8c415000) woken to 710 MHz; 200/200 ring selftest and 1080x2340 CP screen paint verified, HakiosGPU active |
