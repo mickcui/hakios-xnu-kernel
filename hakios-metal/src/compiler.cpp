@@ -2,6 +2,8 @@
 #include "hakios-metal/a6xx.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1236,7 +1238,14 @@ void stageCacheSave(const std::string& path, const CompiledStage& s) {
     // Another Metal client may be compiling the same key. Publish only our own complete file.
     const std::string tmp = path + "." + std::to_string(getpid()) + ".tmp";
     int fd = open(tmp.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0666);
-    if (fd < 0) return;
+    if (fd < 0) {
+        static std::atomic<bool> write_err_reported{false};
+        if (!write_err_reported.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr, "hakios-metal: stage cache write failed for %s: %s (errno %d)\n",
+                         tmp.c_str(), std::strerror(errno), errno);
+        }
+        return;
+    }
     FILE* f = fdopen(fd, "wb");
     if (f == nullptr) {
         close(fd);
@@ -1299,11 +1308,8 @@ std::unique_ptr<CompiledStage> stageCacheLoad(const std::string& path) {
 
 std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, std::string* why, const FunctionConstants& constants, uint32_t iboBase,
                                            const KnownBuffer* known) {
-    std::lock_guard<std::mutex> g(gCompilerLock);
-    if (theCompiler() == nullptr) {
-        refuse(why, std::string("ir3 has no compiler for chip ") + a6xx::activeChip().name);
-        return nullptr;
-    }
+    // Check disk caches before taking gCompilerLock so background shader specialisation never stalls
+    // the window server's render thread on already-cached stages.
     const std::string name = stageCacheName(bitcode, size, constants, iboBase, known);
     const std::string cached = stageCacheWritable(name);
     if (!cached.empty()) {
@@ -1317,16 +1323,22 @@ std::unique_ptr<CompiledStage> compileStage(const void* bitcode, size_t size, st
             p = colon != nullptr ? colon + 1 : nullptr;
             if (dir.empty()) continue;
             if (std::unique_ptr<CompiledStage> s = stageCacheLoad(dir + name)) {
-                // compileStage holds gCompilerLock. One positive receipt per process avoids flooding the boot log.
-                static bool reported = false;
-                if (!reported) {
+                static std::atomic<bool> reported{false};
+                if (!reported.exchange(true, std::memory_order_relaxed)) {
                     std::fprintf(stderr, "hakios-metal: first read-only stage seed hit %s (pid %ld, chip table %#x)\n",
                                  name.c_str() + 1, long(getpid()), a6xx::activeChip().chipId);
-                    reported = true;
                 }
                 return s;
             }
         }
+    }
+    std::lock_guard<std::mutex> g(gCompilerLock);
+    if (theCompiler() == nullptr) {
+        refuse(why, std::string("ir3 has no compiler for chip ") + a6xx::activeChip().name);
+        return nullptr;
+    }
+    if (!cached.empty()) {
+        if (std::unique_ptr<CompiledStage> s = stageCacheLoad(cached)) return s;
     }
     std::unique_ptr<CompiledStage> with = compileStageOnce(bitcode, size, why, constants, iboBase, known);
     std::unique_ptr<CompiledStage> chosen;

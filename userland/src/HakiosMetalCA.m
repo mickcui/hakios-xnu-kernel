@@ -2333,14 +2333,17 @@ hm_boot_arg_set(const char *what)
 	/* (the skeleton makes HM_CACHE_DIR 1777, init.c from var.skel; an image without that line, or a process that may not
 	 * write there, falls back on /var/tmp as before: a cache for this boot only is better than none) */
 	mkdir(HM_CACHE_DIR, 01777);
-	setenv("HAKIOS_METAL_CACHE", access(HM_CACHE_DIR, W_OK | X_OK) == 0 ? HM_CACHE_DIR : (mkdir("/var/tmp/hakios-metal-cache", 0755),
-												 "/var/tmp/hakios-metal-cache"), 0);
+	const char *cacheDir = access(HM_CACHE_DIR, W_OK | X_OK) == 0 ? HM_CACHE_DIR : (mkdir("/var/tmp/hakios-metal-cache", 0755),
+											 "/var/tmp/hakios-metal-cache");
+	setenv("HAKIOS_METAL_CACHE", cacheDir, 0);
 	{
 		struct stat st;
+		BOOL hasSeed = stat(HM_CACHE_SEED, &st) == 0 && S_ISDIR(st.st_mode);
 
-		if (stat(HM_CACHE_SEED, &st) == 0 && S_ISDIR(st.st_mode)) {
+		if (hasSeed) {
 			setenv("HAKIOS_METAL_CACHE_SEED", HM_CACHE_SEED, 0);
 		}
+		hm_print("stage cache: writable=%s (seed=%s)\n", cacheDir, hasSeed ? HM_CACHE_SEED : "none");
 	}
 	setenv("HAKIOS_METAL_LISTING", "0", 0);
 	hm_ensure_spi([self class]);

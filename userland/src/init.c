@@ -1525,6 +1525,138 @@ configure_inject(void)
  */
 #define MAX_VNODES      32768
 
+static int
+parse_i64(const char *s, long long *out)
+{
+	int neg = 0, any = 0;
+	unsigned long long v = 0;
+
+	while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r') {
+		s++;
+	}
+	if (*s == '-') {
+		neg = 1;
+		s++;
+	} else if (*s == '+') {
+		s++;
+	}
+	while (*s >= '0' && *s <= '9') {
+		v = v * 10 + (unsigned long long)(*s - '0');
+		any = 1;
+		s++;
+	}
+	if (!any) {
+		return 0;
+	}
+	*out = neg ? -(long long)v : (long long)v;
+	return 1;
+}
+
+static void
+save_rtc_offset(const char *path, long long offset)
+{
+	char buf[32], tmp[32];
+	int pos = 0, out = 0, fd;
+	unsigned long long u;
+
+	if (offset < 0) {
+		buf[out++] = '-';
+		u = (unsigned long long)(-(offset + 1)) + 1ULL;
+	} else {
+		u = (unsigned long long)offset;
+	}
+	do {
+		tmp[pos++] = (char)('0' + (u % 10));
+		u /= 10;
+	} while (u != 0 && pos < (int)sizeof(tmp));
+	while (pos > 0) {
+		buf[out++] = tmp[--pos];
+	}
+	buf[out++] = '\n';
+	fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd >= 0) {
+		(void)write(fd, buf, (size_t)out);
+		close(fd);
+	}
+}
+
+/*
+ * Keep wall-clock time monotonic across boots using the PMIC hardware RTC
+ * (kern.hakios.rtc_now) plus a persisted offset in /private/var/db/hakios-rtc-offset.
+ * Prevents static boot-arg epoch= from rolling the clock backwards and breaking
+ * chronological stores such as BiomeStorage.
+ */
+static void
+restore_rtc_clock(void)
+{
+	static const char *const offset_path = "/private/var/db/hakios-rtc-offset";
+	static const long long min_valid_wall = 1704067200LL; /* 2024-01-01 UTC */
+	static const long long max_valid_wall = 4102444800LL; /* 2100-01-01 UTC */
+	long long rtc_now = -1;
+	size_t len = sizeof(rtc_now);
+	struct timeval tv;
+
+	if (!var_kept) {
+		return;
+	}
+	for (int tries = 0; tries < 10; tries++) {
+		len = sizeof(rtc_now);
+		if (sysctlbyname("kern.hakios.rtc_now", &rtc_now, &len, NULL, 0) == 0 && rtc_now >= 0) {
+			break;
+		}
+		rtc_now = -1;
+		usleep(50000);
+	}
+	if (rtc_now < 0) {
+		printf("init: rtc: kern.hakios.rtc_now unavailable\n");
+		return;
+	}
+	if (gettimeofday(&tv, NULL) != 0) {
+		return;
+	}
+	char raw[64];
+	long long saved_offset = 0;
+	int have_offset = 0;
+	int fd = open(offset_path, O_RDONLY, 0);
+	if (fd >= 0) {
+		ssize_t n = read(fd, raw, sizeof(raw) - 1);
+		close(fd);
+		if (n > 0) {
+			raw[n] = 0;
+			have_offset = parse_i64(raw, &saved_offset);
+		}
+	}
+	if (have_offset) {
+		long long target = rtc_now + saved_offset;
+		if (target >= min_valid_wall && target < max_valid_wall) {
+			if (target > (long long)tv.tv_sec || (long long)tv.tv_sec < min_valid_wall) {
+				struct timeval ntv = { .tv_sec = target, .tv_usec = 0 };
+				if (settimeofday(&ntv, NULL) == 0) {
+					printf("init: rtc: restored wall clock %lld (rtc_now=%lld offset=%lld)\n",
+					    target, rtc_now, saved_offset);
+				} else {
+					printf("init: rtc: settimeofday failed: %s\n", strerror(errno));
+				}
+			} else if ((long long)tv.tv_sec > target + 60) {
+				long long new_offset = (long long)tv.tv_sec - rtc_now;
+				save_rtc_offset(offset_path, new_offset);
+				printf("init: rtc: advanced offset=%lld (wall=%lld rtc_now=%lld)\n",
+				    new_offset, (long long)tv.tv_sec, rtc_now);
+			} else {
+				printf("init: rtc: wall clock already current (%lld, rtc_now=%lld)\n",
+				    (long long)tv.tv_sec, rtc_now);
+			}
+			return;
+		}
+	}
+	if ((long long)tv.tv_sec >= min_valid_wall && (long long)tv.tv_sec < max_valid_wall) {
+		long long new_offset = (long long)tv.tv_sec - rtc_now;
+		save_rtc_offset(offset_path, new_offset);
+		printf("init: rtc: seeded offset=%lld (wall=%lld rtc_now=%lld)\n",
+		    new_offset, (long long)tv.tv_sec, rtc_now);
+	}
+}
+
 static void
 configure_vnodes(void)
 {
@@ -1592,6 +1724,7 @@ main(int argc, char **argv, char **envp)
 	chmod("/dev/console", 0666);
 	configure_inject();
 	configure_vnodes();
+	restore_rtc_clock();
 	run_rc(in_image("/etc/rc"));
 	printf("\n=== init: done ===\n");
 	reboot(RB_HALT);
