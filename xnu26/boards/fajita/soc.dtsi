@@ -1,0 +1,17 @@
+/dts-v1/;
+
+// SDM845. /soc@0/interrupt-controller@17a00000, /cpus, /psci.
+// The virtual timer is PPI 3 (INTID 19) in /timer, passed by xnuloader.
+/ {
+	name = "sdm845";
+	description = "Qualcomm Snapdragon 845";
+	platform {
+		gic-dist = <0x17a00000>;
+		gic-redist = <0x17a60000>;
+		gic-redist-size = <0x100000>;
+		cores = <8>;
+		core-shift = <8>;
+		small-cores = <0x0f>;
+		psci = "smc";
+	};
+};

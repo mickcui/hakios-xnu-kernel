@@ -2292,19 +2292,12 @@ translate_input(struct air_ctx *c, const struct air_md *node, unsigned *next_var
     * the round trip tile shading exists to avoid, and which belongs to whoever
     * writes the pass splitting and not to this function.
     *
-    * Only the near wall is in the message, because air_error's buffer is 256
-    * bytes (air_private.h) and vsnprintf cuts the rest off mid-word without
-    * saying so: a longer sentence would have ended at "-featureProfile" in
-    * every report, and the second wall is exactly the half that would have
-    * gone. The message names the one that decides and points here for the one
-    * that would decide next.
+    * The selection tests above are specific to the older framework. Parsing
+    * a library from another release cannot tell us which paths it will use.
     */
    if (md_key(node, "air.imageblock") >= 0)
-      return air_error(c, "interface: an imageblock input -- a tile shader nothing on "
-                          "this device can ask for: CoreAnimation builds these only "
-                          "behind -[MTLDevice supportsTileShaders] = "
-                          "supportsFamily:Apple4, and this port claims at most Apple2 "
-                          "(docs/air.md 3 has the other wall)");
+      return air_error(c, "interface: an imageblock input requires tile shader support "
+                          "that this frontend does not implement");
 
    /* system values */
    for (unsigned i = 0; i < ARRAY_SIZE(sysvals); i++) {

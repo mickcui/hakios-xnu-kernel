@@ -55,6 +55,7 @@ enum air_ptr_class {
     * on (air_to_nir.c, slot_at_zero).
     */
    AIR_PTR_SLOT,
+   AIR_PTR_READ_SAMPLER,  /* air.get_read_sampler(), no resource binding */
 };
 
 struct air_ptr {

@@ -12,6 +12,19 @@ collects those constraints in one list.
 Why this is worth doing at all, and what it costs, is argued in `docs/metal.md` section 9. This
 document assumes those measurements and records the decisions taken on top of them.
 
+## QuartzCore on 23G90
+
+The separate 23G90 host run used the AIR64 slice of QuartzCore's universal library and Mesa 25.0.7 with `AIR_CHIP_ID=0x06030001`. All 189 modules matched LLVM after the reader's documented attribute normalization. Of these, 37 vertex shaders, 128 fragment shaders and 8 compute kernels compiled through ir3. The remaining 16 compute kernels declare `air.imageblock`. Determining which paths the new compositor selects requires a runtime test.
+
+The newer `air.read_texture_2d` form passes `air.get_read_sampler()` before the integer coordinates and a matching zero vector before the mip level. The frontend keeps the mip operand and requires a dedicated read handle. Other sampler uses, unrecognized layouts and nonzero vectors need separate evidence. The older coordinate-only form is still supported. The [host regression](../tools/air/read-sampler-check.py) checks both parameter lists against known texels and mip levels with softpipe, then checks malformed inputs. Real GPU execution and CoreAnimation output remain unverified.
+
+```bash
+bash tools/air/mk-host.sh
+python3 -I -B tools/air/read-sampler-check.py
+bash tools/air/reader-check.sh "$QUARTZCORE_AIR64"
+AIR_CHIP_ID=0x06030001 python3 -I -B tools/air/corpus.py --ir3 "$QUARTZCORE_AIR64"
+```
+
 ## Where it stands, and what that does not mean
 
 Of the 456 modules of the device's system `.metallib` files (`tools/air/check.sh`, and

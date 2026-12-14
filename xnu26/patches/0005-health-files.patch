@@ -1,0 +1,12 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -146,6 +146,9 @@
+ bsd/dev/board/board.c	standard
+ bsd/dev/board/backlight.c	standard
+ bsd/dev/board/thermal.c	standard
++bsd/dev/board/health_core.c	standard
++bsd/dev/board/thermal_sdm845.c	standard
++bsd/dev/board/fajita_health.c	standard
+ bsd/dev/board/camera.c	standard
+ bsd/dev/board/mic.c	standard
+ bsd/dev/board/wifi.c	standard

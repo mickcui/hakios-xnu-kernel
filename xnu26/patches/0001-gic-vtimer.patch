@@ -1,0 +1,235 @@
+--- a/arch/arm64/kernel/gic_v3_irq.c
++++ b/arch/arm64/kernel/gic_v3_irq.c
+@@ -75,7 +75,8 @@
+ 
+ #define GIC_SGI_SIGNAL          0           /* cpu_signal(): another processor wants this one's attention */
+ #define GIC_SGI_STOP            1           /* psci_smp_stop_here(): the system is going back to the boot loader */
+-#define GIC_INTID_VTIMER        27          /* EL1 virtual timer PPI */
++/* /arm-io/gic supplies the EL1 virtual timer PPI. QEMU omits it. */
++static uint32_t gic_vtimer_intid = 27;
+ #define GIC_INTID_SPI_MIN       32
+ #define GIC_INTID_SPURIOUS_MIN  1020
+ #define GIC_INTID_SPURIOUS_MOST 1023        /* 1020 to 1023 are no interrupt; above them there are others */
+@@ -351,7 +352,7 @@
+ 		}
+ 		gic_active_iar[cpu] = iar | GIC_IAR_TAKEN;
+ 
+-		if (intid == GIC_INTID_VTIMER) {
++		if (intid == gic_vtimer_intid) {
+ 			/* same sequence as the FIQ path in sleh_fiq() */
+ 			getCpuDatap()->cpu_decrementer = -1; /* Large */
+ 			rtclock_intr(TRUE);
+@@ -462,7 +463,7 @@
+ 	vm_offset_t gicr = gicr_cpu_base[cpu_number()];
+ 
+ 	if (gicr != 0) {
+-		*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_SLEEP_TIMER;
++		*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(gic_vtimer_intid)) = GIC_PRIORITY_SLEEP_TIMER;
+ 	}
+ 	__builtin_arm_dsb(DSB_SY);
+ 	__builtin_arm_wsr64("ICC_PMR_EL1", GIC_PRIORITY_SLEEP_MASK);
+@@ -475,7 +476,7 @@
+ 	vm_offset_t gicr = gicr_cpu_base[cpu_number()];
+ 
+ 	if (gicr != 0) {
+-		*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_DEFAULT;
++		*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(gic_vtimer_intid)) = GIC_PRIORITY_DEFAULT;
+ 	}
+ 	__builtin_arm_dsb(DSB_SY);
+ 	__builtin_arm_wsr64("ICC_PMR_EL1", 0xff);
+@@ -515,7 +516,7 @@
+ {
+ 	int cpu = cpu_number();
+ 	vm_offset_t gicr;
+-	uint32_t mine = 1u << GIC_INTID_VTIMER;
++	uint32_t mine;
+ 
+ 	/*
+ 	 * (the device tree's node is read once, by the boot processor; the rest is done every time a
+@@ -546,6 +547,25 @@
+ 			panic("gic: the device tree's /arm-io/gic reg is unusable: distributor 0x%llx size 0x%llx, "
+ 			    "redistributors 0x%llx size 0x%llx", reg[0], reg[1], reg[2], reg[3]);
+ 		}
++		/* The boot CPU chooses once, before mapping the controller. Keep
++		 * this PPI for every secondary CPU and every wake from sleep. */
++		uint32_t timer = gic_vtimer_intid;
++		if (SecureDTGetProperty(entry, "vtimer-intid", &prop, &prop_size) == kSuccess) {
++			if (prop == NULL || prop_size != sizeof(timer)) {
++				panic("gic: invalid vtimer-intid property");
++			}
++			__builtin_memcpy(&timer, prop, sizeof(timer));
++			if (timer < 16 || timer >= GIC_INTID_SPI_MIN) {
++				panic("gic: vtimer-intid %u is not a PPI", timer);
++			}
++		}
++		/* Keep the existing loader's explicit boot-argument override. */
++		if (PE_parse_boot_argn("vtimer_intid", &timer, sizeof(timer)) &&
++		    (timer < 16 || timer >= GIC_INTID_SPI_MIN)) {
++			panic("gic: vtimer_intid %u is not a PPI", timer);
++		}
++		gic_vtimer_intid = timer;
++
+ 		simple_lock_init(&gic_spi_lock, 0);
+ 		gicd_base = ml_io_map(gicd_phys, reg[1]);
+ 		gicr_base = ml_io_map(gicr_phys, reg[3]);
+@@ -576,6 +596,8 @@
+ 		return;                 /* already set up, and not shut down since */
+ 	}
+ 
++	mine = 1u << gic_vtimer_intid;
++
+ 	/* System-register CPU interface */
+ 	__builtin_arm_wsr64("ICC_SRE_EL1", __builtin_arm_rsr64("ICC_SRE_EL1") | 1);
+ 	__builtin_arm_isb(ISB_SY);
+@@ -612,7 +634,7 @@
+ 	/* Virtual timer PPI (and those): Group 1 (IRQ), default priority, enabled */
+ 	gic_write32(gicr + GICR_IGROUPR0, gic_read32(gicr + GICR_IGROUPR0) | mine);
+ 	gic_write32(gicr + GICR_IGRPMODR0, gic_read32(gicr + GICR_IGRPMODR0) & ~mine);
+-	*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_DEFAULT;
++	*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(gic_vtimer_intid)) = GIC_PRIORITY_DEFAULT;
+ 	gic_write32(gicr + GICR_ISENABLER0, mine);
+ 
+ 	/* Distributor: affinity routing, Group 1 enabled (normally already so) */
+@@ -639,7 +661,7 @@
+ 
+ 	ml_install_interrupt_handler(NULL, 0, NULL, gic_irq_handler, NULL);
+ 	kprintf("gic: v3, distributor %p, cpu %d's redistributor %p, virtual timer on PPI %d\n",
+-	    (void *)gicd_base, cpu, (void *)gicr, GIC_INTID_VTIMER);
++	    (void *)gicd_base, cpu, (void *)gicr, gic_vtimer_intid);
+ }
+ 
+ #endif /* GENERIC_GIC_V3_IRQ */
+--- a/workbench/gic_v3_irq_test.c
++++ b/workbench/gic_v3_irq_test.c
+@@ -142,10 +142,13 @@
+ static uint64_t dt_reg[4] = { GICD_PHYS, sizeof(gicd_mem), GICR_PHYS, sizeof(gicr_mem) };
+ static uint64_t dt_stride;
+ static bool dt_has_stride;
++static uint32_t dt_timer;
++static unsigned int dt_timer_size, timer_reads, maps;
+ 
+ static vm_offset_t
+ ml_io_map(uint64_t phys, uint64_t size)
+ {
++	maps++;
+ 	if (phys == GICD_PHYS && size <= sizeof(gicd_mem)) {
+ 		return (vm_offset_t)gicd_mem;
+ 	}
+@@ -174,6 +177,15 @@
+ 		*size = sizeof(dt_reg);
+ 		return kSuccess;
+ 	}
++	if (strcmp(name, "vtimer-intid") == 0) {
++		timer_reads++;
++		if (dt_timer_size != 0) {
++			*value = &dt_timer;
++			*size = dt_timer_size;
++			return kSuccess;
++		}
++		return kError;
++	}
+ 	if (strcmp(name, "redistributor-stride") == 0 && dt_has_stride) {
+ 		*value = &dt_stride;
+ 		*size = sizeof(dt_stride);
+@@ -245,10 +257,10 @@
+ 	CHECK(init(), "bring-up panicked: %s", panic_text);
+ 	nwrites = 0;
+ 	iar_queue[iar_count++] = 4096;
+-	iar_queue[iar_count++] = GIC_INTID_VTIMER;
++	iar_queue[iar_count++] = gic_vtimer_intid;
+ 	take_interrupts();
+ 	CHECK(written("ICC_EOIR1_EL1", 4096), "the extended SPI was ended");
+-	CHECK(written("ICC_EOIR1_EL1", GIC_INTID_VTIMER) && timer_ticks == 1, "the timer behind it was taken and ended");
++	CHECK(written("ICC_EOIR1_EL1", gic_vtimer_intid) && timer_ticks == 1, "the timer behind it was taken and ended");
+ 	CHECK(reg32(gicd_mem, ICENABLERE0) == 1, "masked in GICD_ICENABLER0E: 0x%x", reg32(gicd_mem, ICENABLERE0));
+ 	CHECK(gic_unhandled_count == 1 && gic_last_unhandled == 4096, "counted: %llu, last %u",
+ 	    (unsigned long long)gic_unhandled_count, gic_last_unhandled);
+@@ -280,7 +292,7 @@
+ 		nwrites = 0;
+ 		iar_count = iar_next = 0;
+ 		iar_queue[iar_count++] = intid;
+-		iar_queue[iar_count++] = GIC_INTID_VTIMER;
++		iar_queue[iar_count++] = gic_vtimer_intid;
+ 		take_interrupts();
+ 		CHECK(!written_at_all("ICC_EOIR1_EL1"), "%llu: no end written", (unsigned long long)intid);
+ 		CHECK(iar_next == 1, "%llu: the loop stopped there", (unsigned long long)intid);
+@@ -306,7 +318,7 @@
+ 	CHECK(init(), "the second bring-up panicked: %s", panic_text);
+ 	CHECK(written("ICC_IGRPEN1_EL1", 1), "Group 1 on again");
+ 	CHECK(written("ICC_PMR_EL1", 0xff), "every priority accepted again");
+-	CHECK(reg32(gicr_mem, 0x20000 + GICR_ISENABLER0) & (1u << GIC_INTID_VTIMER), "the timer enabled again");
++	CHECK(reg32(gicr_mem, 0x20000 + GICR_ISENABLER0) & (1u << gic_vtimer_intid), "the timer enabled again");
+ 	CHECK(gicr_cpu_base[this_cpu] == (vm_offset_t)gicr_mem + 0x20000, "the same redistributor");
+ }
+ 
+@@ -343,10 +355,70 @@
+ 	CHECK(gicd_base == 0, "nothing mapped");
+ }
+ 
++static void
++timer_route(uint32_t property, const char *args, uint32_t expected)
++{
++	controller(0x1f);
++	dt_timer_size = property ? sizeof(dt_timer) : 0;
++	dt_timer = property;
++	boot_args = args;
++	CHECK(init(), "timer setup: %s", panic_text);
++	if (failures) {
++		return;
++	}
++	CHECK(gic_vtimer_intid == expected, "selected %u", gic_vtimer_intid);
++	uint32_t enabled = reg32(gicr_mem, 0x20000 + GICR_ISENABLER0);
++	CHECK((enabled & 0xffff0000u) == (1u << expected), "enabled PPIs %x", enabled);
++	iar_queue[iar_count++] = expected;
++	take_interrupts();
++	CHECK(timer_ticks == 1 && written("ICC_EOIR1_EL1", expected), "one timer tick and end");
++	volatile uint8_t *priority = (uint8_t *)gicr_mem + 0x20000 + GICR_IPRIORITYR(expected);
++	gic_v3_irq_sleep_enter();
++	CHECK(*priority == GIC_PRIORITY_SLEEP_TIMER, "sleep priority");
++	gic_v3_irq_sleep_exit();
++	CHECK(*priority == GIC_PRIORITY_DEFAULT, "wake priority");
++	gic_v3_irq_cpu_shutdown();
++	dt_timer = 0;
++	boot_args = "";
++	set32(gicr_mem, 0x20000 + GICR_ISENABLER0, 0);
++	CHECK(init(), "restart: %s", panic_text);
++	CHECK(reg32(gicr_mem, 0x20000 + GICR_ISENABLER0) & (1u << expected), "restart PPI");
++	this_cpu = 0;
++	mpidr = 0;
++	CHECK(init(), "second core: %s", panic_text);
++	CHECK(reg32(gicr_mem, GICR_ISENABLER0) & (1u << expected), "secondary PPI");
++	CHECK(timer_reads == 1, "read DT exactly once");
++}
++
++static void timer_default(void) { timer_route(0, "", 27); }
++static void timer_fajita(void) { timer_route(19, "", 19); }
++static void timer_low(void) { timer_route(16, "", 16); }
++static void timer_high(void) { timer_route(31, "", 31); }
++static void timer_override(void) { timer_route(27, "vtimer_intid=19", 19); }
++
++static void
++timer_invalid(void)
++{
++	controller(0x1f);
++	const unsigned invalid[][2] = { {19, 1}, {19, 8}, {0, 4}, {15, 4}, {32, 4}, {0xffffffff, 4} };
++	for (unsigned i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
++		dt_timer = invalid[i][0];
++		dt_timer_size = invalid[i][1];
++		CHECK(!init() && strstr(panic_text, "vtimer-intid"), "reject invalid DT entry %u", i);
++	}
++	dt_timer = 19;
++	boot_args = "vtimer_intid=32";
++	CHECK(!init() && strstr(panic_text, "vtimer_intid"), "reject out-of-range override");
++	CHECK(maps == 0 && nwrites == 0, "reject before mapping or programming any CPU");
++}
++
+ int
+ main(int argc, char **argv)
+ {
+ 	static const struct { const char *name; void (*run)(void); } scenarios[] = {
++		{ "timer_default", timer_default }, { "timer_fajita", timer_fajita },
++		{ "timer_low", timer_low }, { "timer_high", timer_high },
++		{ "timer_override", timer_override }, { "timer_invalid", timer_invalid },
+ 		{ "espi_ended", espi_ended }, { "lpi_ended", lpi_ended }, { "special_not_ended", special_not_ended },
+ 		{ "restart_after_shutdown", restart_after_shutdown }, { "bad_stride_refused", bad_stride_refused },
+ 		{ "stride_past_the_end", stride_past_the_end }, { "distributor_too_small", distributor_too_small },

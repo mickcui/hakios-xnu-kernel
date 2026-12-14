@@ -59,7 +59,8 @@ print_name(struct printer *p, char sigil, const char *name)
    bool plain = name[0] != 0 && !(name[0] >= '0' && name[0] <= '9');
    for (const char *c = name; *c && plain; c++)
       plain = is_ident_char(*c);
-   fputc(sigil, p->fp);
+   if (sigil)
+      fputc(sigil, p->fp);
    if (plain) {
       fputs(name, p->fp);
    } else {
@@ -788,7 +789,7 @@ print_function(struct printer *p, const struct air_function *f)
             fputc('\n', fp);
          if (blk->name) {
             /* a label is a name without its sigil */
-            print_name(p, '%', blk->name);
+            print_name(p, 0, blk->name);
             fputs(":\n", fp);
          } else {
             struct hash_entry *e = _mesa_hash_table_search(p->slots, blk);

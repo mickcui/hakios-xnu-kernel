@@ -1,0 +1,196 @@
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -50,7 +50,9 @@
+ 	uint64_t v_baseAddr, v_display, v_rowBytes, v_width, v_height, v_depth;
+ };
+ 
+-#define BOOT_LINE_LENGTH 608
++/* xnu-12377 pexpert/pexpert/arm64/boot.h. Only for the iOS 26 build. */
++#define BOOT_LINE_LENGTH 1024
++#define UART_PHANDLE 0x75617274u /* arch/arm64/boot/src/run.c, QEMU's PL011 */
+ 
+ struct boot_args {
+ 	uint16_t revision;
+@@ -67,6 +69,10 @@
+ 	uint64_t bootFlags;
+ 	uint64_t memSizeActual;
+ };
++_Static_assert(sizeof(struct boot_args) == 0x480, "XNU 12377 boot_args");
++_Static_assert(offsetof(struct boot_args, commandLine) == 0x6c, "XNU command line");
++_Static_assert(offsetof(struct boot_args, bootFlags) == 0x470, "XNU boot flags");
++_Static_assert(offsetof(struct boot_args, memSizeActual) == 0x478, "XNU memory size");
+ 
+ #define MH_MAGIC_64      0xFEEDFACFu
+ #define LC_SEGMENT_64    0x19
+@@ -931,8 +937,15 @@
+ 	uint64_t stop;                  /* ours to write: the host wants the run to end ("oem stop") */
+ 	uint64_t magic2;                /* "XNULIVE2": the kernel is new enough to have what follows */
+ 	uint64_t sound;                 /* (a virtual address too) the same for a recording of the sound */
+-	uint64_t magic3, display_trace; /* additive XNULIVE3; display_trace is a virtual descriptor address */
++	/* The prefix up through sound is shared. 12377 inserts crumb before
++	 * XNULIVE3 and reports a screen address, not a display trace. */
++	union {
++		struct { uint64_t magic3, display_trace; } legacy;
++		struct { uint64_t crumb, magic3, screen, magic4, screen_seq, screen_geometry; } xnu26;
++	};
+ };
++_Static_assert(offsetof(struct kernel_live, stop) == 0x48, "loader stop request");
++_Static_assert(offsetof(struct kernel_live, xnu26.magic3) == 0x68, "XNU 12377 live data");
+ 
+ /*
+  * Battery state shared with XNU.  Qualcomm's charger firmware remains a UEFI
+@@ -3381,7 +3394,7 @@
+ 
+ 	/* --- boot_args ------------------------------------------------------ */
+ 	struct boot_args *ba = (struct boot_args *)ba_pa;
+-	memset(ba, 0, sizeof(*ba));
++	memset(ba, 0, PAGE_SIZE_MAX); /* the entire reserved boot_args page */
+ 	ba->revision = 2;
+ 	ba->version = 2;
+ 	ba->virtBase = KERNEL_VIRT_BASE;
+@@ -3549,6 +3562,8 @@
+ 	dt_prop_u32(&w, "display-rotation", 0);
+ 	/* how the kernel is to ask the firmware for more cores (PSCI) */
+ 	dt_prop_str(&w, "psci-method", plat->psci_hvc ? "hvc" : "smc");
++	/* bsd/dev/board/board.c must reject unknown boards. No fallback row. */
++	dt_prop_str(&w, "darwin-board", plat->name);
+ 	/* the time now, by the firmware's clock (the kernel has no real-time clock driver) */
+ 	uint64_t epoch = firmware_epoch();
+ 	if (epoch != 0) {
+@@ -3617,6 +3632,9 @@
+ 	 */
+ 	dt_begin(&w, "defaults");
+ 	dt_prop_u32(&w, "kern.vm_compressor", 2);
++	if (plat->uart != 0) {
++		dt_prop_u32(&w, "serial-device", UART_PHANDLE);
++	}
+ 	dt_end(&w);
+ 
+ 	/* the product: screen class, artwork scale, name ... as on the real phone */
+@@ -3710,6 +3728,9 @@
+ 		dt_prop_u64(&w, "peripheral-frequency", 24000000ULL);
+ 		if (plat->small_cores & (1u << ((cpu_mpidr[i] >> plat->core_shift) & 31))) {
+ 			dt_prop_u32(&w, "small-core", 1);
++			dt_prop_u32(&w, "cluster-type", 'E');
++		} else {
++			dt_prop_u32(&w, "cluster-type", 'P');
+ 		}
+ 		dt_end(&w);
+ 	}
+@@ -3743,6 +3764,7 @@
+ 		dt_begin(&w, "uart0");
+ 		dt_prop_str(&w, "device_type", "uart");
+ 		dt_prop_str(&w, "compatible", "arm,pl011");
++		dt_prop_u32(&w, "AAPL,phandle", UART_PHANDLE);
+ 		reg2[0] = plat->uart - plat->io_base;
+ 		reg2[1] = 0x1000;
+ 		dt_prop(&w, "reg", reg2, sizeof(reg2));
+@@ -3871,9 +3893,10 @@
+ 	display_trace_len = 0;
+ 	if (kernel_live != NULL && (uint64_t)(uintptr_t)kernel_live >= kern_lo &&
+ 	    (uint64_t)(uintptr_t)kernel_live <= kern_hi - sizeof(*kernel_live) &&
+-	    kernel_live->magic3 == HKDT_LIVE_MAGIC && kernel_live->display_trace != 0 &&
++	    kernel_live->xnu26.magic3 != HKDT_LIVE_MAGIC &&
++	    kernel_live->legacy.magic3 == HKDT_LIVE_MAGIC && kernel_live->legacy.display_trace != 0 &&
+ 	    checkpoint != CHECKPOINT_SELFTEST) {
+-		uint64_t descriptor_pa = kernel_live->display_trace + slide;
++		uint64_t descriptor_pa = kernel_live->legacy.display_trace + slide;
+ 		if (descriptor_pa >= kern_lo && descriptor_pa <= kern_hi - 3 * sizeof(uint64_t)) {
+ 			const uint64_t *descriptor = (const uint64_t *)(uintptr_t)descriptor_pa;
+ 			uint64_t pa = descriptor[0], bytes = descriptor[1];
+@@ -3925,7 +3948,34 @@
+ 			set_result("returned", klog_len, 0);
+ 		}
+ 	}
++	if (klog_len != 0 && ((uint64_t)(uintptr_t)klog < phys_base ||
++	    klog_len > win_size || (uint64_t)(uintptr_t)klog - phys_base > win_size - klog_len ||
++	    klog_len > sizeof(out_buf) - log_len - 8192)) {
++		print("\nInvalid kernel log range or length\n");
++		set_result("invalid-log", klog_len, 0);
++		write_logs(NULL, 0);
++		return 0;
++	}
+ 	write_logs(klog, klog_len);
++#if defined(HAKIOS_QEMU_TEST)
++	if (PLAT == &platform_qemu_virt && kernel_live != NULL &&
++	    (uint64_t)(uintptr_t)kernel_live >= kern_lo &&
++	    (uint64_t)(uintptr_t)kernel_live <= kern_hi - sizeof(*kernel_live) &&
++	    kernel_live->magic == KERNEL_LIVE_MAGIC && kernel_live->magic2 == KERNEL_LIVE_MAGIC2 &&
++	    kernel_live->xnu26.magic3 == HKDT_LIVE_MAGIC &&
++	    kernel_live->xnu26.magic4 == 0x344556494c554e58ULL) {
++		print("\nQEMU XNULIVE4 heartbeat %d\n", kernel_live->heartbeat);
++	}
++	/* No USB host in the emulator. Keep staged logs unchanged, also
++	 * report the actual kernel log on its virtual serial console. */
++	if (PLAT == &platform_qemu_virt && klog_len != 0) {
++		print("\n== QEMU RETURN LOG ==\n");
++		for (uint64_t i = 0; i < klog_len; i++) {
++			put_char(klog[i]);
++		}
++		print("\n== END QEMU RETURN LOG ==\n");
++	}
++#endif
+ 	return 1;
+ }
+ 
+@@ -4452,6 +4502,9 @@
+  */
+ #define PHONE_WIDTH     1125            /* the screen of the iPhone X, whose identity we carry */
+ #define PHONE_HEIGHT    2436
++/* vc_clear_screen() uses 128-bit stores even when the width is odd.
++ * Keep the visible width. Only the emulated XR24 pitch is padded. */
++#define RAMFB_PITCH     ((PHONE_WIDTH * 4u + 15u) & ~15u)
+ #define FW_CFG_BASE     0x09020000ULL   /* QEMU virt: data at +0, selector at +8, DMA address at +16 */
+ #define FW_CFG_FILE_DIR 0x19
+ #define FW_CFG_DMA_SELECT 0x08
+@@ -4494,7 +4547,7 @@
+ 		char name[56];
+ 	} file;
+ 	uint32_t count, select = 0;
+-	uint64_t fb = 0, bytes = (uint64_t)PHONE_WIDTH * 4 * PHONE_HEIGHT;
++	uint64_t fb = 0, bytes = (uint64_t)RAMFB_PITCH * PHONE_HEIGHT;
+ 
+ 	*(volatile uint16_t *)(FW_CFG_BASE + 8) = __builtin_bswap16(FW_CFG_FILE_DIR);
+ 	fw_cfg_read(&count, sizeof(count));
+@@ -4514,7 +4567,7 @@
+ 	cfg.flags = 0;
+ 	cfg.width = be32(PHONE_WIDTH);
+ 	cfg.height = be32(PHONE_HEIGHT);
+-	cfg.stride = be32(PHONE_WIDTH * 4);
++	cfg.stride = be32(RAMFB_PITCH);
+ 	dma.control = be32(select << 16 | FW_CFG_DMA_SELECT | FW_CFG_DMA_WRITE);
+ 	dma.length = be32(sizeof(cfg));
+ 	dma.address = __builtin_bswap64((uint64_t)(uintptr_t)&cfg);
+@@ -4531,7 +4584,7 @@
+ 	SCREEN.base = fb;
+ 	SCREEN.width = PHONE_WIDTH;
+ 	SCREEN.height = PHONE_HEIGHT;
+-	SCREEN.stride = PHONE_WIDTH * 4;
++	SCREEN.stride = RAMFB_PITCH;
+ }
+ 
+ /*
+@@ -4820,11 +4873,23 @@
+ 		} else if (SCREEN.base == 0x9D400000ULL) {
+ 			PLAT = &platform_fajita;        /* sdm845-oneplus-common.dtsi: splash@9d400000 */
+ 		} else {
++#if defined(HAKIOS_QEMU_TEST)
+ 			ramfb_phone_screen();
++#else
++			print("Unrecognized framebuffer, no QEMU MMIO on device\n");
++			return 0;
++#endif
+ 		}
+ 		print("display %d x %d at %x\n", (uint64_t)SCREEN.width, (uint64_t)SCREEN.height, SCREEN.base);
+ 	}
+ 	print("platform %s\n", PLAT->name);
++#if defined(HAKIOS_QEMU_TEST)
++	if (PLAT != &platform_qemu_virt) {
++		print("QEMU-only build, refusing phone platform\n");
++		return 0;
++	}
++	print("QEMU ID_AA64ISAR1_EL1=%x stride=%d\n", READ_SYSREG(ID_AA64ISAR1_EL1), (uint64_t)SCREEN.stride);
++#endif
+ 	if (PLAT == &platform_fajita) {
+ 		gic_timer_probe();
+ 	}

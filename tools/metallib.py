@@ -20,9 +20,30 @@ TYPES = {0: 'vertex', 1: 'fragment', 2: 'kernel', 3: 'unqualified', 4: 'visible'
          5: 'extern', 6: 'intersection'}
 
 
+def air64(data):
+    """Use the same AIR64 slice as hakios_metallib_thin, including on iOS 26."""
+    if data[:4] != b'\xca\xfe\xba\xbe':
+        return data
+    if len(data) < 8:
+        raise ValueError('truncated universal header')
+    count, = struct.unpack_from('>I', data, 4)
+    for index in range(min(count, 64)):
+        pos = 8 + 20 * index
+        if pos + 20 > len(data):
+            raise ValueError('truncated universal slice table')
+        cpu, _, offset, length, _ = struct.unpack_from('>5I', data, pos)
+        if cpu == 0x01000017:
+            if offset + length > len(data):
+                raise ValueError('AIR64 slice outside file')
+            return data[offset:offset + length]
+    raise ValueError('no AIR64 slice')
+
+
 def parse(path):
-    b = open(path, 'rb').read()
-    assert b[:4] == b'MTLB', 'not a metallib: %r' % b[:4]
+    with open(path, 'rb') as source:
+        b = air64(source.read())
+    if b[:4] != b'MTLB':
+        raise ValueError('not a metallib: %r' % b[:4])
     (ver_maj, ver_min) = struct.unpack_from('<HH', b, 4)
     total = struct.unpack_from('<Q', b, 0x10)[0]
     funcs_off = struct.unpack_from('<Q', b, 0x18)[0]

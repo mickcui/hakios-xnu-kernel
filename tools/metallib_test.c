@@ -178,28 +178,40 @@ static int
 list(const char *path)
 {
 	FILE *file = fopen(path, "rb");
-	uint8_t *data;
+	uint8_t *data = NULL;
+	const uint8_t *thin;
+	size_t thin_size;
 	long size;
 	struct hakios_metallib info;
-	struct hakios_metallib_function *f;
+	struct hakios_metallib_function *f = NULL;
 	const char *why = NULL;
+	int result = 2; /* I/O or allocation failure, distinct from a rejected file */
 
 	if (file == NULL || fseek(file, 0, SEEK_END) != 0 || (size = ftell(file)) < 0 || fseek(file, 0, SEEK_SET) != 0) {
 		perror(path);
-		return 1;
+		goto out;
 	}
 	data = malloc((size_t)size + 1);
-	if (fread(data, 1, (size_t)size, file) != (size_t)size) {
+	if (data == NULL || fread(data, 1, (size_t)size, file) != (size_t)size) {
 		perror(path);
-		return 1;
+		goto out;
 	}
-	fclose(file);
-	if (hakios_metallib_parse(data, (size_t)size, &info, NULL, 0, &why) != 0) {
+	if (hakios_metallib_thin(data, (size_t)size, &thin, &thin_size, &why) != 0 ||
+	    hakios_metallib_parse(thin, thin_size, &info, NULL, 0, &why) != 0) {
 		printf("%s: %s\n", path, why);
-		return 1;
+		result = 1;
+		goto out;
 	}
 	f = calloc(info.count ? info.count : 1, sizeof(*f));
-	hakios_metallib_parse(data, (size_t)size, &info, f, info.count, &why);
+	if (f == NULL) {
+		perror("calloc");
+		goto out;
+	}
+	if (hakios_metallib_parse(thin, thin_size, &info, f, info.count, &why) != 0) {
+		printf("%s: %s\n", path, why);
+		result = 1;
+		goto out;
+	}
 	printf("%u functions\n", info.count);
 	for (uint32_t i = 0; i < info.count; i++) {
 		char air[32];
@@ -207,17 +219,23 @@ list(const char *path)
 		uint64_t length;
 
 		snprintf(air, sizeof(air), "%u.%u.%u.%u", f[i].air[0], f[i].air[1], f[i].air[2], f[i].air[3]);
-		if (hakios_metallib_bitcode(data, (size_t)size, &f[i], &bc, &length) != 0) {
+		if (hakios_metallib_bitcode(thin, thin_size, &f[i], &bc, &length) != 0) {
 			printf("%.*s: its wrapper points outside its module\n", (int)f[i].name_length, f[i].name);
-			return 1;
+			result = 1;
+			goto out;
 		}
 		printf("  %-52.*s %-13s air %s  module %llu\n", (int)f[i].name_length, f[i].name,
 		    f[i].type == HAKIOS_METALLIB_NO_TYPE ? "?" : f[i].type < 7 ? hakios_metallib_type_name(f[i].type) : "type?",
 		    air, (unsigned long long)f[i].module_size);
 	}
+	result = 0;
+out:
+	if (file != NULL) {
+		fclose(file);
+	}
 	free(f);
 	free(data);
-	return 0;
+	return result;
 }
 
 int

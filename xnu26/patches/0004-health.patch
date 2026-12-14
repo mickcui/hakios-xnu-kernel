@@ -1,0 +1,257 @@
+--- a/drivers/board/Kconfig
++++ b/drivers/board/Kconfig
+@@ -10,6 +10,17 @@
+ 	help
+ 	  Which board this is and what it has (board/board.c): every other driver asks it. Not a choice.
+ 
++config FAJITA_HEALTH
++	bool "Fajita RAM diagnostic battery and temperature guard"
++	default n
++	depends on LOADER_RETURN && !QCOM_THERMAL && !BATTERY_FROM_LOADER && !QCOM_UFS
++	depends on !QCOM_CPUFREQ && !QCOM_SCMI_PERF && !QCOM_SPMI && !ADRENO_A6XX
++	depends on !BT_WCN6750 && !BACKLIGHT && !WIFI_WCN6750 && !AUDIO_DSP && !MODEM_SM7325
++	depends on !QCOM_TLMM && !QCOM_GCC
++	help
++	  Explicit health_diag=1 only. One CPU, bounded run, BQ274xx via the
++	  board's GPIO pair and both SDM845 TSENS blocks. No charger control.
++
+ config INPUT_QUEUE
+ 	def_bool y
+ 	help
+--- a/drivers/board/drivers.c
++++ b/drivers/board/drivers.c
+@@ -25,6 +25,7 @@
+ #include "kconfig.h"                    /* (the configuration: CONFIG_NAME 1 or 0, tools/gen_headers.py) */
+ #include "log.h"
+ 
++extern void fajita_health_init(void);
+ extern void hakios_bt_uart_init(void);
+ extern void hakios_bt_wcn6750_init(void);
+ extern void hakios_scmi_perf_init(void);
+@@ -77,6 +78,10 @@
+ 		hakios_hid_init();     /* /dev/hakios-hid: the HID devices programs make (board/hid.c, MiniIOHIDResource.cpp) */
+ 	}
+ 	hakios_board_init();            /* which board this is and what it has, in the log (board/board.c) */
++
++	if (CONFIG_FAJITA_HEALTH) {
++		fajita_health_init();
++	}
+ 
+ 	/* the processor */
+ 	if (CONFIG_QCOM_SCMI_PERF) {
+--- a/arch/arm64/kernel/loader_return.c
++++ b/arch/arm64/kernel/loader_return.c
+@@ -45,6 +45,10 @@
+ 
+ void loader_log_putc(char c);
+ void loader_return(void);
++extern bool fajita_health_quiesce(void);
++void loader_health_stop(void);
++bool loader_health_ready(void);
++static bool loader_ending, loader_timer_armed;
+ extern void hakios_adreno_quiesce(void);
+ extern void hakios_adreno_stop(void);
+ extern void hakios_adreno_minute(void);
+@@ -587,10 +591,34 @@
+ 	}
+ }
+ 
++/* As on 8796, never return ownership while a pin restore is uncertain.
++ * Keep the live ring in its original format for the supervising loader. */
++static void __attribute__((noreturn))
++loader_health_quarantine(void)
++{
++	loader_log_line("\nhealth26: QUARANTINE GPIO handoff unconfirmed; physical power-off required\n");
++	size_t line = (size_t)4 << ((__builtin_arm_rsr64("CTR_EL0") >> 16) & 15);
++	for (uintptr_t p = (uintptr_t)loader_log & ~(line - 1); p < (uintptr_t)loader_log + sizeof(loader_log); p += line) {
++		__asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
++	}
++	__asm__ volatile("dc cvac, %0" :: "r"((uintptr_t)&loader_log_len) : "memory");
++	__asm__ volatile("dc cvac, %0" :: "r"((uintptr_t)&loader_log_ring_at) : "memory");
++	__asm__ volatile("dc cvac, %0" :: "r"((uintptr_t)&loader_log_wrapped) : "memory");
++#if defined(GENERIC_GIC_V3_IRQ)
++	gic_v3_irq_cpu_shutdown();
++#endif
++	__asm__ volatile("dsb sy" ::: "memory");
++	for (;;) {
++		__asm__ volatile("wfi");
++	}
++}
++
+ void
+ loader_return(void)
+ {
+-	static bool quiescing;
++	static bool quiescing, restoring;
++
++	__atomic_store_n(&loader_ending, true, __ATOMIC_RELEASE);
+ 
+ 	hakios_ufs_close();             /* no read of the storage in flight from here on */
+ #if defined(GENERIC_PSCI_SMP)
+@@ -609,11 +637,19 @@
+ 	 */
+ 	(void) ml_set_interrupts_enabled(FALSE);
+ 	/* (a panic in one of them comes back here: the rest is not tried again, the loader is gone back to) */
++	if (restoring) {
++		loader_health_quarantine();
++	}
+ 	if (quiescing) {
+ 		loader_jump(0, 0);
+ 		return;
+ 	}
+ 	quiescing = true;
++	restoring = true;
++	if (!fajita_health_quiesce()) {
++		loader_health_quarantine();
++	}
++	restoring = false;
+ 	hakios_bt_uart_quiesce();     /* Bluetooth enable low and its power/clock votes dropped */
+ 	hakios_ufs_quiesce();          /* this kernel's requests to the storage done, UEFI's list as it was, for the log */
+ 	hakios_adreno_quiesce();       /* the GPU block, if it was started, has tables in memory that is about to be reused */
+@@ -729,24 +765,42 @@
+ 	hk_stack_snapshot();
+ }
+ 
+-static void
+-loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+-{
+-	static const char banner[] = "\n--- loader_return_after expired ---\n";
+-	uint32_t cpu = 0, as_panic = 0;
+-
+-	for (const char *c = banner; *c; c++) {
+-		loader_log_putc(*c);
+-	}
+-	PE_parse_boot_argn("return_panic", &as_panic, sizeof(as_panic));
++bool
++loader_health_ready(void)
++{
++	return loader_stub_slot[1] != 0 && loader_stub_slot[2] == 0 && !loader_live.stop &&
++	       __atomic_load_n(&loader_timer_armed, __ATOMIC_ACQUIRE) &&
++	       !__atomic_load_n(&loader_ending, __ATOMIC_ACQUIRE);
++}
++
++enum loader_end_cause { END_TIMER, END_HOST, END_HEALTH };
++
++static void
++loader_end_run(enum loader_end_cause cause)
++{
++	uint32_t cpu = 0, as_panic = 0, diag = 0;
++	bool timed = cause == END_TIMER;
++	bool health = cause == END_HEALTH || PE_parse_boot_argn("health_diag", &diag, sizeof(diag));
++
++	if (__atomic_exchange_n(&loader_ending, true, __ATOMIC_ACQ_REL)) {
++		return;
++	}
++	loader_log_line(timed ? "\n--- loader_return_after expired ---\n" :
++	    cause == END_HOST ? "\n--- the host asked for the end of the run: back to the loader ---\n" :
++	    "\n--- health26 protective stop ---\n");
++	if (timed && !health) {
++		PE_parse_boot_argn("return_panic", &as_panic, sizeof(as_panic));
++	}
+ 	/* the watched processes once more, as the run ends: what is written now reaches the host in the
+ 	 * log the loader stages after the return, and the one of ten seconds ago may have been pushed out
+ 	 * of the ring by then (a megabyte of the window server's lines in ten seconds) */
+-	if (PE_parse_boot_arg_str("stacks", (char [8]){ 0 }, 8)) {
++	if (timed && !health && PE_parse_boot_arg_str("stacks", (char [8]){ 0 }, 8)) {
+ 		hk_stack_snapshot();
+ 	}
+ 	if (!as_panic) {
+-		hakios_var_save_on_return();   /* the data volume kept, while the system is still whole */
++		if (!health) {
++			hakios_var_save_on_return();
++		}
+ 		hakios_adreno_stop();          /* a GPU kept for the system is given back while there is a thread to wait in */
+ 		hakios_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
+ 		hakios_adsp_stop();            /* and the audio DSP */
+@@ -760,16 +814,19 @@
+ 	{
+ 		int boot_cpu = master_processor->cpu_id;      /* (master_cpu was never set in this kernel) */
+ 
+-		if (!PE_parse_boot_argn("return_cpu", &cpu, sizeof(cpu)) && cpu_number() != boot_cpu) {
++		if ((!timed || health || !PE_parse_boot_argn("return_cpu", &cpu, sizeof(cpu))) && cpu_number() != boot_cpu) {
+ 			cpu = (uint32_t)boot_cpu;
+ 			if (cpu_xcall((int)cpu, loader_return_test, (void *)(uintptr_t)(as_panic ? 2 : 1)) == KERN_SUCCESS) {
+ 				for (;;) {
+ 					delay_for_interval(1000, NSEC_PER_MSEC);
+ 				}
+ 			}
+-		}
+-	}
+-	if (PE_parse_boot_argn("return_cpu", &cpu, sizeof(cpu)) && cpu <= (uint32_t)ml_get_max_cpu_number() &&
++			if (health) {
++				panic("health26: could not hand stop to boot CPU");
++			}
++		}
++	}
++	if (timed && !health && PE_parse_boot_argn("return_cpu", &cpu, sizeof(cpu)) && cpu <= (uint32_t)ml_get_max_cpu_number() &&
+ 	    cpu_xcall((int)cpu, loader_return_test, (void *)(uintptr_t)(as_panic ? 2 : 1)) == KERN_SUCCESS) {
+ 		for (;;) {
+ 			delay_for_interval(1000, NSEC_PER_MSEC);        /* that processor ends it */
+@@ -778,6 +835,18 @@
+ 	loader_return_test((void *)(uintptr_t)(as_panic ? 2 : 1));
+ }
+ 
++void
++loader_health_stop(void)
++{
++	loader_end_run(END_HEALTH);
++}
++
++static void
++loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	loader_end_run(END_TIMER);
++}
++
+ __startup_func
+ static void
+ loader_return_timer_init(void)
+@@ -789,11 +858,19 @@
+ 		return;
+ 	}
+ 	thread_call_t call = thread_call_allocate(loader_return_timer, NULL);
++	if (!call) {
++		panic("loader: cannot allocate return timer");
++	}
+ 	clock_interval_to_deadline(seconds, NSEC_PER_SEC, &deadline);
+ 	thread_call_enter_delayed(call, deadline);
++	__atomic_store_n(&loader_timer_armed, true, __ATOMIC_RELEASE);
+ 	/* the snapshot of the watched processes ten seconds before: the host's last look at the live log has it */
+ 	if (seconds > 20) {
+ 		thread_call_t snap = thread_call_allocate(hk_stack_snapshot_call, NULL);
++		if (!snap) {
++			loader_log_line("loader: no snapshot timer\n");
++			return;
++		}
+ 		clock_interval_to_deadline(seconds - 10, NSEC_PER_SEC, &deadline);
+ 		thread_call_enter_delayed(snap, deadline);
+ 	}
+@@ -812,16 +889,8 @@
+ 	uint64_t deadline;
+ 
+ 	if (loader_live.stop) {
+-		static const char banner[] = "\n--- the host asked for the end of the run: back to the loader ---\n";
+-		for (const char *c = banner; *c; c++) {
+-			loader_log_putc(*c);
+-		}
+-		hakios_var_save_on_return();
+-		hakios_adreno_stop();
+-		hakios_wifi_stop();
+-		hakios_adsp_stop();
+-		hakios_mpss_stop();
+-		loader_return();
++		loader_end_run(END_HOST);
++		return;
+ 	}
+ 	clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
+ 	thread_call_enter_delayed(loader_stop_call, deadline);
+@@ -832,6 +901,9 @@
+ loader_stop_poll_init(void)
+ {
+ 	loader_stop_call = thread_call_allocate(loader_stop_poll, NULL);
++	if (!loader_stop_call) {
++		panic("loader: cannot allocate stop poll");
++	}
+ 	loader_stop_poll(NULL, NULL);
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, loader_stop_poll_init);

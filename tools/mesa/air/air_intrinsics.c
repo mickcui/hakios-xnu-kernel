@@ -1979,6 +1979,8 @@ static bool
 tex_handle(struct air_ctx *c, const struct air_inst *in, unsigned operand,
            enum air_ptr_class want, struct air_ptr *out)
 {
+   if (operand >= in->num_operands)
+      return air_error(c, "intrinsic: missing texture argument %u", operand - 1);
    struct air_val *v = air_get(c, in->operands[operand]);
    if (!v)
       return false;
@@ -2152,6 +2154,34 @@ tex_coord_and_layer(struct air_ctx *c, const struct air_inst *in,
    return coord;
 }
 
+/* The 23G90 QuartzCore form is (texture, read sampler, xy, zero, mip, access).
+ * It still fetches by integer coordinates. Accept only the zero vector seen
+ * in these modules and keep the mip operand, including a computed mip.
+ */
+static bool
+check_read_sampler(struct air_ctx *c, const struct air_inst *in)
+{
+   if (in->num_operands != 7)
+      return air_error(c, "intrinsic: unexpected read sampler argument count");
+   struct air_val *marker = air_get(c, in->operands[2]);
+   if (!marker || marker->kind != AIR_VAL_PTR || marker->ptr.class != AIR_PTR_READ_SAMPLER ||
+       marker->ptr.offset || in->operands[2]->type->addrspace != 2)
+      return air_error(c, "intrinsic: expected air.get_read_sampler()");
+
+   const struct air_type *xy = in->operands[3]->type;
+   const struct air_constant *zero = air_value_as_constant(in->operands[4]);
+   const struct air_type *flags = in->operands[6]->type;
+   uint64_t access;
+   if (xy->kind != AIR_TYPE_VECTOR || xy->count != 2 || xy->elem->kind != AIR_TYPE_INT ||
+       (xy->elem->bits != 16 && xy->elem->bits != 32) || in->operands[5]->type != xy->elem ||
+       flags->kind != AIR_TYPE_INT || flags->bits != 32 ||
+       !air_const_uint(in->operands[6], &access) || access > 1)
+      return air_error(c, "intrinsic: unexpected 2D read sampler signature");
+   if (!zero || zero->ckind != AIR_CONST_NULL || zero->base.type != xy)
+      return air_error(c, "intrinsic: read sampler requires a matching zero vector");
+   return true;
+}
+
 static bool
 texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *n)
 {
@@ -2275,6 +2305,15 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    struct air_ptr samp = { 0 };
    bool have_sampler = !strcmp(t.op, "sample") || !strcmp(t.op, "gather") ||
                        !strcmp(t.op, "lod");
+   bool read_sampler = !strcmp(t.op, "read") && in->num_operands > arg &&
+                       in->operands[arg]->type->kind == AIR_TYPE_POINTER;
+   if (read_sampler) {
+      if (strcmp(n->part[0], "read_texture_2d"))
+         return air_error(c, "intrinsic: unsupported read sampler on air.%s", n->part[0]);
+      if (!check_read_sampler(c, in))
+         return false;
+      arg++;
+   }
    if (have_sampler) {
       if (!tex_handle(c, in, arg, AIR_PTR_SAMPLER, &samp))
          return false;
@@ -2373,6 +2412,10 @@ texture_op(struct air_ctx *c, const struct air_inst *in, const struct air_name *
    nir_def *coord = tex_coord_and_layer(c, in, &t, n, &arg, ncoord);
    if (!coord)
       return false;
+   if (read_sampler)
+      arg++;  /* the checked zero vector */
+   if (!strcmp(t.op, "read") && arg >= in->num_operands)
+      return air_error(c, "intrinsic: missing texture level or sample index");
 
    if (!strcmp(t.op, "read") && tex.is_image) {
       uint64_t extra;
@@ -2619,6 +2662,15 @@ air_translate_call(struct air_ctx *c, const struct air_inst *in, const char *nam
 
    if (strncmp(name, "air.", 4))
       return air_call_in_module(c, in, name);
+
+   if (!strcmp(name, "air.get_read_sampler")) {
+      if (in->num_operands != 1 || in->base.type->kind != AIR_TYPE_POINTER ||
+          in->base.type->addrspace != 2)
+         return air_error(c, "intrinsic: invalid air.get_read_sampler signature");
+      struct air_ptr p = { .class = AIR_PTR_READ_SAMPLER };
+      air_set(c, &in->base, air_val_ptr(c, p));
+      return true;
+   }
 
    struct air_name n;
    if (!split_name(name, &n))

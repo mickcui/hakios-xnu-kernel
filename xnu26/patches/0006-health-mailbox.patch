@@ -1,0 +1,12 @@
+--- a/xnuloader/loader.c
++++ b/xnuloader/loader.c
+@@ -3473,7 +3473,8 @@
+ 		}
+ 		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
+ 	}
+-	if (battery_requested) {
++	/* battery=1 also selects a kernel gauge. Only advertise a live UEFI producer. */
++	if (battery_requested && charger_enabled) {
+ 		static const char prefix[] = "battery_shared_pa=0x";
+ 		static const char hex[] = "0123456789abcdef";
+ 		uint64_t address = (uint64_t)(uintptr_t)&charger_shared;

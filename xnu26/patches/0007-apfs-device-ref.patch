@@ -1,0 +1,131 @@
+--- a/fs/apfs/apfs_vfsops.c
++++ b/fs/apfs/apfs_vfsops.c
+@@ -43,7 +43,7 @@
+ };
+ 
+ static int
+-apfs_dev_read(void *ctx, uint64_t off, void *buf, size_t len)
++apfs_read_meta(void *ctx, uint64_t off, void *buf, size_t len)
+ {
+ 	struct apfs_devctx *dc = ctx;
+ 	char *out = buf;
+@@ -90,7 +90,7 @@
+ #define APFS_DATA_MAX (128 * 1024)
+ 
+ static int
+-apfs_dev_read_data(void *ctx, uint64_t off, void *buf, size_t len)
++apfs_read_data(void *ctx, uint64_t off, void *buf, size_t len)
+ {
+ 	struct apfs_devctx *dc = ctx;
+ 	char *out = buf;
+@@ -129,6 +129,36 @@
+ 		len -= n;
+ 	}
+ 	return 0;
++}
++
++/*
++ * A mounted volume holds a usecount. Pin the device only for the duration
++ * of a read, including error paths and concurrent reads by the pool.
++ * During mount the caller already has an iocount: do not wait for drain.
++ */
++static int
++apfs_dev_io(struct apfs_devctx *dc, uint64_t off, void *buf, size_t len, bool data)
++{
++	int error = vnode_getwithref_noblock(dc->dc_devvp);
++
++	if (error != 0) {
++		return error;
++	}
++	error = data ? apfs_read_data(dc, off, buf, len) : apfs_read_meta(dc, off, buf, len);
++	vnode_put(dc->dc_devvp);
++	return error;
++}
++
++static int
++apfs_dev_read(void *ctx, uint64_t off, void *buf, size_t len)
++{
++	return apfs_dev_io(ctx, off, buf, len, false);
++}
++
++static int
++apfs_dev_read_data(void *ctx, uint64_t off, void *buf, size_t len)
++{
++	return apfs_dev_io(ctx, off, buf, len, true);
+ }
+ 
+ /* ------------------------------------------------------------- where the time goes */
+@@ -1294,9 +1324,15 @@
+ 		vfs_setflags(mp, MNT_RDONLY);
+ 	}
+ 	if (error == 0) {
++		/* After a root switch devfs goes away before this volume. Keeping
++		 * the lookup iocount until unmount would stall devfs in vnode_drain. */
++		error = vnode_ref(vp);
++	}
++	if (error == 0) {
+ 		bool shared = false;
+ 
+ 		error = VNOP_OPEN(vp, FREAD, ctx);
++		bool opened = error == 0;
+ 		if (error == EBUSY && apfs_device_held(vnode_specrdev(vp))) {
+ 			/*
+ 			 * Mounted already -- by us, another container of it (the root's RAM disk and the
+@@ -1307,10 +1343,6 @@
+ 			error = 0;
+ 		}
+ 		if (error == 0) {
+-			/*
+-			 * The iocount from the lookup is kept for as long as the volume is
+-			 * mounted; apfs_unmount() closes and drops it.
+-			 */
+ 			error = apfs_mount_common(mp, vp, ctx, container, volume);
+ 			if (error == 0) {
+ 				APFS_MP(mp)->am_owns_devvp = true;
+@@ -1327,14 +1359,16 @@
+ 					}
+ 					snprintf(vfs_statfs(mp)->f_mntfromname, MAXPATHLEN, "%s%s", path, opts);
+ 				}
+-			} else if (!shared) {
++			}
++		}
++		if (error != 0) {
++			vnode_rele(vp);
++			if (opened) {
+ 				(void)VNOP_CLOSE(vp, FREAD, ctx);
+ 			}
+ 		}
+-		if (error != 0) {
+-			vnode_put(vp);
+-		}
+-	} else if (vp != NULLVP) {
++	}
++	if (vp != NULLVP) {
+ 		vnode_put(vp);
+ 	}
+ 	kfree_data(path, MAXPATHLEN);
+@@ -1366,12 +1400,20 @@
+ 	lck_mtx_unlock(&apfs_pool_lock);
+ 	vfs_setfsprivate(mp, NULL);
+ 	if (am->am_owns_devvp && am->am_devvp != NULLVP) {
++		/* Match dounmount: hold an iocount across the last usecount
++		 * drop and close. A shared volume never opened the device. */
++		vnode_t vp = am->am_devvp;
++
++		vnode_getalways(vp);
++		vnode_rele(vp);
+ 		if (!am->am_shares_devvp) {
+-			(void)VNOP_CLOSE(am->am_devvp, FREAD, ctx);
+-		}
+-		vnode_put(am->am_devvp);
+-	}
++			(void)VNOP_CLOSE(vp, FREAD, ctx);
++		}
++		vnode_put(vp);
++	}
++	struct apfs_devctx *dc = am->am_nx.dev.ctx;
+ 	apfs_free_mount(am);
++	kfree_type(struct apfs_devctx, dc);
+ 	return 0;
+ }
+ 

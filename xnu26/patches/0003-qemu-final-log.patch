@@ -1,0 +1,17 @@
+--- a/tools/qemu-kernel.sh
++++ b/tools/qemu-kernel.sh
+@@ -176,4 +176,14 @@
+ 	fi
+ 	sleep 1
+ done
++# A guest can finish a whole return log and power off between polls.
++# Check its final bytes after a clean exit, only for a passive log wait.
++# Pending input, a missing screen and an abnormal exit must still fail.
++if [ -z "$reached$typed$screen$then" ] && ! kill -0 "$qemu" 2> /dev/null; then
++	if wait "$qemu" && grep -aqE "$until_text" "$log"; then
++		reached=1
++		echo "qemu-kernel: final match after clean QEMU exit"
++	fi
++	qemu=''
++fi
+ if [ -n "$reached" ] && [ -n "$typed" ] && kill -0 "$qemu" 2> /dev/null; then

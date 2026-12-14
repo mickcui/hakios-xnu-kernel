@@ -1,0 +1,13 @@
+/dts-v1/;
+
+// Kernel identification only. Our xnuloader supplies /chosen/darwin-board.
+// No upstream loader section: its schema does not carry the timer PPI.
+/ {
+	name = "fajita";
+	description = "OnePlus 6T";
+	soc = "sdm845";
+	features = <>;
+	backlight {
+		type = "none";
+	};
+};
